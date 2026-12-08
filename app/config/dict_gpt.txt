@@ -4,7 +4,4 @@
 // ウマ娘	赛马娘
 // トレセン学園	训练中心学园
 
-// 2026-10-11: official Japanese names and existing user Chinese term; unresolved Chinese names stay explicit.
-ラモーヌ	ラモーヌ [待确认]
-ラモさん	ラモさん [待确认]
-アルダン	阿尔丹
+// 角色译名由 translation_glossary.json 统一管理。

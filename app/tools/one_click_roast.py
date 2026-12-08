@@ -2429,10 +2429,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--source", default="", help="Video URL or local video path")
     parser.add_argument("--job-name", default="", help="Optional output job folder name")
     parser.add_argument("--autostart", action="store_true", help="Start processing after the window opens")
+    parser.add_argument("--data-root", type=Path, help="Open the v2 panel for this task directory")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--quick"]:
+        from quick_roast import main as run_workbench
+        raise SystemExit(run_workbench(sys.argv[2:]))
     enable_high_dpi()
     args = parse_args()
     sources = [args.source] if args.autostart and args.source else []
@@ -2440,4 +2444,9 @@ if __name__ == "__main__":
     output_dir = ""
     if not sources:
         sources, job_name, output_dir = consume_autorun_request()
-    AutoRoastApp(sources, job_name, output_dir).mainloop()
+    app = AutoRoastApp(sources, job_name, output_dir)
+    if args.data_root:
+        app.v2_panel.data_root_var.set(str(args.data_root.resolve()))
+        app.notebook.select(app.v2_tab)
+        app.v2_panel.refresh()
+    app.mainloop()

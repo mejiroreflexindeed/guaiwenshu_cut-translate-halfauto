@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,6 +97,13 @@ def apply_native_dictionary(text: str, entries: list[NativeDictionaryEntry]) -> 
     return result
 
 
+def _term_pattern(source: str) -> re.Pattern:
+    spelling = re.escape(source)
+    if source in {"ダイヤ", "ファイン", "アルダン", "ラモーヌ"}:
+        spelling = rf"(?<![ァ-ヺー]){spelling}(?![ァ-ヺー])"
+    return re.compile(spelling)
+
+
 def native_glossary_prompt(
     entries: list[NativeDictionaryEntry],
     source_text: str,
@@ -105,16 +113,17 @@ def native_glossary_prompt(
     lines: list[str] = []
     remaining = source_text
     excluded = excluded_sources or set()
-    for entry in entries:
+    for entry in sorted(entries, key=lambda item: len(item.source), reverse=True):
         if entry.source in excluded:
             continue
-        if entry.source not in remaining:
+        pattern = _term_pattern(entry.source)
+        if not pattern.search(remaining):
             continue
         line = f"{entry.source}->{entry.target}"
         if entry.note:
             line += f" #{entry.note}"
         lines.append(line)
-        remaining = remaining.replace(entry.source, "")
+        remaining = pattern.sub(" ", remaining)
     return "\n".join(lines)
 
 
@@ -211,7 +220,7 @@ def resolved_term_target(source: str, text: str, glossary: dict[str, object]) ->
 def protect_terms(text: str, glossary: dict[str, object]) -> str:
     protected = text
     for source in sorted(glossary, key=len, reverse=True):
-        protected = protected.replace(source, resolved_term_target(source, text, glossary))
+        protected = _term_pattern(source).sub(lambda _: resolved_term_target(source, text, glossary), protected)
     return protected
 
 
@@ -219,10 +228,11 @@ def ensure_required_terms(source_text: str, translated_text: str, glossary: dict
     """Replace identifiable source spellings in place; never invent missing text."""
     result = translated_text.strip()
     for source in sorted(glossary, key=len, reverse=True):
-        if source not in source_text:
+        pattern = _term_pattern(source)
+        if not pattern.search(source_text):
             continue
         target = resolved_term_target(source, source_text, glossary)
-        result = result.replace(source, target)
+        result = pattern.sub(lambda _: target, result)
     return result
 
 
@@ -230,9 +240,10 @@ def missing_required_terms(source_text: str, translated_text: str, glossary: dic
     missing = []
     remaining = source_text
     for source in sorted(glossary, key=len, reverse=True):
-        if source in remaining:
+        pattern = _term_pattern(source)
+        if pattern.search(remaining):
             target = resolved_term_target(source, source_text, glossary)
             if target and target not in translated_text:
                 missing.append(target)
-            remaining = remaining.replace(source, "")
+            remaining = pattern.sub(" ", remaining)
     return missing

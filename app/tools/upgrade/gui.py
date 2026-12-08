@@ -76,6 +76,8 @@ def action_states(row: dict | None, fmt: str | None, *, session: dict | None, so
 
 
 def cli_argv(*args: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [str(Path(sys.executable).with_name("roast.exe")), *args]
     return [sys.executable, "-X", "utf8", "-m", "upgrade.cli", *args]
 
 
@@ -194,6 +196,7 @@ class V2Panel(ttk.Frame):
         ttk.Entry(top, textvariable=self.data_root_var, width=60).grid(row=0, column=1, sticky="we", padx=4)
         ttk.Button(top, text="浏览...", command=self._choose_root).grid(row=0, column=2)
         ttk.Button(top, text="刷新", command=self.refresh).grid(row=0, column=3, padx=(4, 0))
+        ttk.Button(top, text="API 设置…", command=self.open_api_settings).grid(row=1, column=3, padx=(4, 0), pady=(4, 0))
         ttk.Label(top, text="编辑器").grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Entry(top, textvariable=self.editor_var, width=60).grid(row=1, column=1, sticky="we", padx=4, pady=(4, 0))
         ttk.Button(top, text="浏览...", command=self._choose_editor).grid(row=1, column=2, pady=(4, 0))
@@ -237,6 +240,18 @@ class V2Panel(ttk.Frame):
         self.log.pack(fill=tk.BOTH, expand=False, pady=(4, 0))
 
     # ---- state
+    def open_api_settings(self) -> None:
+        from upgrade.gui_services import open_settings
+        root = self.data_root()
+        if root is None:
+            self.write("请先选择任务数据根目录。")
+            return
+        window = getattr(self, "_api_window", None)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            return
+        self._api_window = open_settings(self, root, self.write)
+
     def data_root(self) -> Path | None:
         value = self.data_root_var.get().strip()
         return Path(value) if value and (Path(value) / "projects").is_dir() else None

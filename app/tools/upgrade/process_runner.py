@@ -242,7 +242,8 @@ class ProcessHandle:
                 self.process.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 self.process.terminate()
-        except (OSError, ValueError):
+        except (OSError, ValueError, SystemError):
+            # Detached Windows workers can hit a CPython CTRL_BREAK_EVENT error; the owned job still needs cleanup.
             pass
 
     def terminate(self, *, reason: str = "cancelled", grace_seconds: float = CANCEL_GRACE_SECONDS) -> None:
@@ -251,7 +252,8 @@ class ProcessHandle:
             return
         self.cancelled = True
         self.emit({"event": "process_cancel_requested", "pid": self.process.pid, "reason": reason})
-        self.request_exit()
+        if grace_seconds > 0:
+            self.request_exit()
         deadline = time.monotonic() + grace_seconds
         while time.monotonic() < deadline and self.process.poll() is None:
             time.sleep(POLL_SECONDS)

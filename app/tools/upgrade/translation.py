@@ -22,21 +22,25 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import shutil
 import socket
 import threading
 import time
+import unicodedata
 import urllib.parse
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from upgrade import dictionary
 from upgrade.contracts import ContractError, SCHEMA_VERSION, canonical_json, load_record, parse_json_text, require_record, sha256_bytes, sha256_text, signature, utc_now
+from upgrade.deepseek import ENDPOINT as DEEPSEEK_ENDPOINT, MODEL as DEEPSEEK_MODEL, http_error, require_key
 from upgrade.process_runner import CancelToken, ProcessHandle, process_spec
 from upgrade.storage import artifact_ref, atomic_write_text, render_json, safe_join
 
-TRANSLATION_ADAPTER_VERSION = 1
+TRANSLATION_ADAPTER_VERSION = 7
 PROTOCOL_ID = "sakura_plain_text_v1"
 MAX_ATTEMPTS = 3                      # first attempt + two retries (plan 8.4); never multiplied by an outer loop
 RETRY_PAUSE_SECONDS = 2.0
@@ -48,6 +52,30 @@ DEFAULT_ENDPOINT = "http://127.0.0.1:8989"
 PARAMETER_DEFAULTS = {"batch_size": 10, "context_size": 16384, "gpu_layers": 100, "temperature": 0.3, "top_p": 0.8, "workers": 1,
                       "use_native_dictionaries": True, "native_prompt_mode": "不使用"}
 EventSink = Callable[[dict], None]
+STRUCTURAL_REVIEW_REASONS = {
+    "TRANSLATION_SUBTITLE_LABEL": "译文混进了字幕编号",
+    "TRANSLATION_PROMPT_LEAK": "译文混进了系统提示",
+    "TRANSLATION_EXTRA_LINES": "译文混进了多行内容，请核对是否串句",
+    "TRANSLATION_SOURCE_COPIED": "日文原文整条留在译文中",
+    "TRANSLATION_REPEATED_STREAM": "模型持续重复同一句字幕，请对照日文补译这一行",
+}
+REPEATED_STREAM_MARKER = "〔译文循环，待校对〕"
+_SUBTITLE_LABEL = re.compile(r"字幕\s*(?:第\s*)?\d+\s*(?:条\s*)?:")
+_NAME_ONLY = re.compile(r"(?:[\u30a1-\u30faー]{2,}|[\u3041-\u30ff\u3400-\u9fff]+(?:さん|ちゃん))")
+_PHRASE_BREAK = re.compile(r"[\n、，。！？!?：:]+")
+
+
+def selected_provider(settings: dict) -> str:
+    provider = settings.get("provider", "sakura")
+    if provider not in ("sakura", "deepseek"):
+        raise ContractError("CONFIG_UNSUPPORTED_COMMAND", "translation.provider must be sakura or deepseek")
+    return provider
+
+
+def remote_reference(name: str) -> dict:
+    """Identity of a service configuration, not a digest of the remote model."""
+    digest = sha256_text(f"{DEEPSEEK_ENDPOINT}/{name}")
+    return {"resource_id": name, "content_sha256": digest, "manifest_sha256": digest}
 
 
 @dataclass
@@ -238,8 +266,9 @@ class Transport:
     """One request at a time against the owned server. A watcher thread closes the socket on cancel and raises a
     waiting event when the stream has been silent for STALL_NOTICE_SECONDS; it never terminates the request."""
 
-    def __init__(self, runtime: TranslationRuntime):
+    def __init__(self, runtime: TranslationRuntime, *, external_key: str | None = None):
         self.runtime = runtime
+        self.external_key = external_key
         self.lock = threading.Lock()
         self.connection: http.client.HTTPConnection | None = None
         self.raw_socket: socket.socket | None = None        # the OS socket of the running request; shut down from the watcher on cancel
@@ -312,7 +341,14 @@ class Transport:
         metadata: dict[str, Any] = {"started_at": utc_now(), "url": url, "method": "POST", "request_bytes": len(data), "request_sha256": sha256_bytes(data),
                                     "connect_timeout_seconds": CONNECT_TIMEOUT_SECONDS, "generation_deadline": None, "state": "REQUESTED"}
         atomic_write_text(exchange_dir / "exchange.json", render_json(metadata))
-        connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=CONNECT_TIMEOUT_SECONDS)
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if self.external_key:
+            if url != DEEPSEEK_ENDPOINT + "/chat/completions":
+                raise ContractError("CONFIG_UNSUPPORTED_COMMAND", "the external translation credential is only valid at the official DeepSeek endpoint")
+            connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=CONNECT_TIMEOUT_SECONDS)
+            headers["Authorization"] = "Bearer " + self.external_key
+        else:
+            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=CONNECT_TIMEOUT_SECONDS)
         if self.runtime.cancel.is_set():
             raise ContractError("PROCESS_CANCELLED", "cancelled before the translation request was sent", retryable=True)
         try:
@@ -323,24 +359,35 @@ class Transport:
                 self.raw_socket = connection.sock
                 self.last_activity = time.monotonic()
                 self.stall_notified = False
-            connection.request("POST", parsed.path or "/", body=data, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+            connection.request("POST", parsed.path or "/", body=data, headers=headers)
             response = connection.getresponse()
             content_type = response.headers.get("Content-Type", "")
             metadata.update(status=response.status, content_type=content_type, state="RECEIVING")
             if response.status != 200:
                 body = response.read()
+                if self.external_key:
+                    body = body.replace(self.external_key.encode("utf-8"), b"[REDACTED]")
                 (exchange_dir / "response.body").write_bytes(body)
                 metadata.update(state="FAILED", response_bytes=len(body), response_sha256=sha256_bytes(body))
+                if self.external_key and response.status in (401, 402, 403):
+                    raise http_error(response.status)
                 raise TranslationFailure(f"HTTP {response.status}", code=_code_for_http_error(response.status, body), kind=f"http_{response.status}",
                                          details={"status": response.status, "body_preview": body[:500].decode("utf-8", errors="replace")})
-            if "text/event-stream" in content_type.lower():
+            if "text/event-stream" in content_type.lower() and not self.external_key:
                 def forward(content: str) -> None:
                     self.touch()
                     if on_stream is not None:
                         on_stream(content)
-                result = read_chat_stream(_Touching(response, self.touch), exchange_dir, metadata, forward)
+                try:
+                    result = read_chat_stream(_Touching(response, self.touch), exchange_dir, metadata, forward)
+                except TranslationFailure as exc:
+                    metadata.update(state="REJECTED", kind=exc.kind, error=str(exc))
+                    response.close()
+                    raise
             else:
                 body = response.read()
+                if self.external_key:
+                    body = body.replace(self.external_key.encode("utf-8"), b"[REDACTED]")
                 (exchange_dir / "response.body").write_bytes(body)
                 metadata.update(response_bytes=len(body), response_sha256=sha256_bytes(body))
                 result = json.loads(body.decode("utf-8"))
@@ -442,29 +489,88 @@ def _units(batch: list[dict]) -> list[list[dict]]:
     return units
 
 
+def _extra_lines_threshold(source_lines: int) -> int:
+    return max(6, source_lines * 2 + 1)
+
+
+def structural_review_flags(source_text: str, raw_text: str) -> list[str]:
+    """Detect bad response structure while keeping the complete response for review."""
+    if raw_text == REPEATED_STREAM_MARKER:
+        return ["TRANSLATION_REPEATED_STREAM"]
+    normalized = unicodedata.normalize("NFKC", raw_text)
+    flags = []
+    if _SUBTITLE_LABEL.search(normalized):
+        flags.append("TRANSLATION_SUBTITLE_LABEL")
+    if all(phrase in normalized for phrase in ("编号", "时间码", "片段身份")):
+        flags.append("TRANSLATION_PROMPT_LEAK")
+    source_lines = sum(bool(line.strip()) for line in source_text.splitlines())
+    target_lines = sum(bool(line.strip()) for line in raw_text.splitlines())
+    if target_lines >= _extra_lines_threshold(source_lines):
+        flags.append("TRANSLATION_EXTRA_LINES")
+    unchanged = "".join(normalized.split()) == "".join(unicodedata.normalize("NFKC", source_text).split())
+    if unchanged and (re.search(r"[\u3041-\u3096\u30a1-\u30fa]", normalized) or normalized.strip(" 。！!．.") == "次回予告"):
+        flags.append("TRANSLATION_SOURCE_COPIED")
+    return flags
+
+
+def _watch_repeated_lines(items: list[dict]) -> Callable[[str], None] | None:
+    """Recognize repeated complete captions while the response is still streaming."""
+    if any(_SUBTITLE_LABEL.search(unicodedata.normalize("NFKC", item["text"])) for item in items):
+        return None
+    parts: list[str] = []
+    previous: tuple[bool, str] | None = None
+    repetitions = 0
+    input_lines = sum(bool(line.strip()) for item in items for line in item["text"].splitlines())
+    plain_limit = _extra_lines_threshold(input_lines)
+
+    def observe(delta: str) -> None:
+        nonlocal previous, repetitions
+        *lines, remainder = delta.split("\n")
+        for line in lines:
+            parts.append(line)
+            complete = unicodedata.normalize("NFKC", "".join(parts).strip())
+            parts.clear()
+            label = _SUBTITLE_LABEL.match(complete)
+            body = (bool(label), complete[label.end():].strip() if label else complete)
+            repetitions = repetitions + 1 if body[1] and body == previous else 1
+            previous = body
+            if repetitions == (4 if label else plain_limit):
+                raise TranslationFailure(f"the same caption was repeated in {repetitions} consecutive lines", kind="repeated_subtitle_stream")
+        parts.append(remainder)
+
+    return observe
+
+
 def _translate_batch(batch: list[dict], *, by_id: dict[int, dict], transport: Transport, checkpoint: Checkpoint, endpoint: str, model_name: str, system_prompt: str,
-                     params: dict, glossary_text: str, runtime: TranslationRuntime, stats: dict) -> None:
+                     params: dict, glossary_text: str, runtime: TranslationRuntime, stats: dict, external: bool = False) -> None:
     """Translate one batch with the legacy unit/retry rules; mapped cues are checkpointed immediately."""
     from sakura_client import plain_translation_payload
-    units = _units(batch)
-    url = endpoint + "/v1/chat/completions"
+    units = [(items, False) for items in _units(batch)]
+    url = endpoint + ("/chat/completions" if external else "/v1/chat/completions")
     while units:
-        items = units.pop(0)
-        payload = plain_translation_payload(model_name, system_prompt, items, batch, temperature=params["temperature"], top_p=params["top_p"], glossary_text=glossary_text)
+        items, review_retry = units.pop(0)
+        prompt = system_prompt
+        reference = items if review_retry else batch
+        if review_retry:
+            prompt += "\n请只翻译本次请求里的这一条日文正文，输出对应的中文。保留原意，不加入其他条目、编号或提示。"
+        payload = plain_translation_payload(model_name, prompt, items, reference, temperature=params["temperature"], top_p=params["top_p"], glossary_text=glossary_text)
+        if external:
+            payload.update(stream=False, thinking={"type": "disabled"})
         prompt_sha256 = sha256_text(canonical_json(payload["messages"]))
         last: TranslationFailure | None = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
             if runtime.cancel.is_set():
                 raise ContractError("PROCESS_CANCELLED", "translation cancelled between requests", retryable=True)
             exchange_dir = checkpoint.new_exchange_dir()
-            record: dict[str, Any] = {"started_at": utc_now(), "items": items, "reference": batch, "attempt": attempt, "max_attempts": MAX_ATTEMPTS, "state": "REQUESTED",
+            record: dict[str, Any] = {"started_at": utc_now(), "items": items, "reference": reference, "attempt": attempt, "max_attempts": MAX_ATTEMPTS, "state": "REQUESTED",
                                       "prompt_sha256": prompt_sha256}
             exchange_dir.mkdir(parents=True)
             atomic_write_text(exchange_dir / "translation.json", render_json(record))
             stats["requests"] += 1
             runtime.emit({"event": "translation_request", "ids": [item["id"] for item in items], "attempt": attempt, "exchange": exchange_dir.name})
             try:
-                response = transport.post_json(url, payload, exchange_dir=exchange_dir)
+                response = transport.post_json(url, payload, exchange_dir=exchange_dir,
+                                               on_stream=_watch_repeated_lines(items) if not external else None)
                 choice = response["choices"][0]
                 record["finish_reason"] = choice.get("finish_reason")
                 if choice.get("finish_reason") == "length":
@@ -484,16 +590,46 @@ def _translate_batch(batch: list[dict], *, by_id: dict[int, dict], transport: Tr
                     # plan 8.4: the raw response is saved; the unit is split into per-cue requests; no line is guessed
                     record.update(state="AMBIGUOUS_LINES", line_count=len(lines), expected_lines=len(items))
                     stats["ambiguous_splits"] += 1
-                    units = [[item] for item in items] + units
+                    units = [([item], False) for item in items] + units
                     break
-                for item_id, raw_text in parsed.items():
-                    checkpoint.commit(by_id[item_id], raw_text, exchange_dir=exchange_dir, mapping=record["mapping"], prompt_sha256=prompt_sha256)
-                record.update(state="MAPPED", translations={str(key): value for key, value in parsed.items()})
-                runtime.emit({"event": "translation_mapped", "ids": sorted(parsed), "mapping": record["mapping"]})
+                retry_items, committed_ids, flagged = [], [], {}
+                for item in items:
+                    item_id = int(item["id"])
+                    raw_text = parsed[item_id]
+                    flags = structural_review_flags(str(item["text"]), raw_text)
+                    if flags:
+                        flagged[str(item_id)] = flags
+                    if flags and not review_retry:
+                        retry_items.append(item)
+                    else:
+                        checkpoint.commit(by_id[item_id], raw_text, exchange_dir=exchange_dir, mapping=record["mapping"], prompt_sha256=prompt_sha256)
+                        committed_ids.append(item_id)
+                if retry_items:
+                    stats["quality_retries"] = stats.get("quality_retries", 0) + len(retry_items)
+                units = [([item], True) for item in retry_items] + units
+                record.update(state="MAPPED", translations={str(key): value for key, value in parsed.items()},
+                              quality_flags=flagged, quality_retry_ids=[item["id"] for item in retry_items])
+                runtime.emit({"event": "translation_mapped", "ids": committed_ids, "mapping": record["mapping"]})
                 break
             except TranslationFailure as exc:
                 last = exc
                 record.update(state="FAILED", error_type=type(exc).__name__, error=str(exc), code=exc.code, kind=exc.kind)
+                if exc.kind == "repeated_subtitle_stream":
+                    record["state"] = "REJECTED_REPEAT"
+                    if len(items) > 1:
+                        stats["ambiguous_splits"] += 1
+                        stats["quality_retries"] = stats.get("quality_retries", 0) + len(items)
+                        units = [([item], True) for item in items] + units
+                    elif not review_retry:
+                        stats["quality_retries"] = stats.get("quality_retries", 0) + 1
+                        units.insert(0, (items, True))
+                    else:
+                        item_id = int(items[0]["id"])
+                        record.update(state="NEEDS_REVIEW", mapping="source_only_after_repeated_stream")
+                        checkpoint.commit(by_id[item_id], REPEATED_STREAM_MARKER, exchange_dir=exchange_dir,
+                                          mapping=record["mapping"], prompt_sha256=prompt_sha256)
+                    runtime.emit({"event": "translation_repeated_stream", "ids": [item["id"] for item in items], "result": record["state"]})
+                    break
                 if exc.code == "CONTEXT_EXCEEDED" and exc.kind != "generation_truncated":
                     break                                   # a request the server cannot fit will not fit on a retry either
                 if attempt < MAX_ATTEMPTS:
@@ -543,6 +679,9 @@ def _apply_traced(text: str, entries: list) -> tuple[str, list[dict]]:
 def postprocess(cue: dict, raw_text: str, loaded: dict) -> dict:
     """Legacy post-processing of one cue: post dictionary, in-place required terms, review flags. Nothing is appended."""
     from voice_dictionary import apply_native_dictionary, ensure_required_terms, has_unreviewed_kana, missing_required_terms
+    if raw_text == REPEATED_STREAM_MARKER:
+        return {"target_text": raw_text, "flags": ["CHECK", "TRANSLATION_REPEATED_STREAM"],
+                "trace": {"raw_model_text": None, "placeholder_reason": "repeated_subtitle_stream"}}
     glossary = loaded["glossary"]
     after_post, post_applied = _apply_traced(raw_text, loaded["post"])
     text = ensure_required_terms(cue["input_text"], after_post, glossary)
@@ -551,7 +690,8 @@ def postprocess(cue: dict, raw_text: str, loaded: dict) -> dict:
     missing_terms = list(dict.fromkeys(required_missing + gpt_missing))
     allowed = [entry.target for entry in loaded["required_glossary_entries"] + loaded["gpt"] + loaded["post"]]
     kana = has_unreviewed_kana(text, allowed)
-    flags: list[str] = []
+    structure = structural_review_flags(cue["pre_text"], raw_text)
+    flags: list[str] = structure + (["CHECK"] if structure else [])
     if kana:
         flags += ["TRANSLATION_JAPANESE_PRESENT", "CHECK"]
     if missing_terms:
@@ -560,47 +700,75 @@ def postprocess(cue: dict, raw_text: str, loaded: dict) -> dict:
         flags += ["TRANSLATION_UNCERTAIN", "CHECK"]
     return {"target_text": text, "flags": sorted(set(flags)), "trace": {"raw_model_text": raw_text, "post_dictionary": post_applied, "after_post": after_post,
                                                                          "required_terms_replaced_in_place": after_post != text, "missing_terms": missing_terms,
-                                                                         "japanese_letters_remaining": kana, "uncertain_marker": "[待确认]" in text}}
+                                                                         "japanese_letters_remaining": kana, "uncertain_marker": "[待确认]" in text,
+                                                                         "structural_review_flags": structure}}
 
 
 # --------------------------------------------------------------------------- Interface
 
 def translation_signature(*, segments_sha256: str, source_revision_id: str, dictionary_sha256: str, accepted: list[str], prompt: str, engine_sha256: str,
-                          model_sha256: str, params: dict) -> str:
+                          model_sha256: str, params: dict, provider: str = "sakura") -> str:
     """Everything that changes the translation output (plan 8.4 / 10.3): segments, dictionary, prompt, engine, model, parameters."""
-    return signature({"adapter_version": TRANSLATION_ADAPTER_VERSION, "protocol": PROTOCOL_ID, "segments_sha256": segments_sha256, "source_revision_id": source_revision_id,
+    return signature({"adapter_version": TRANSLATION_ADAPTER_VERSION, "protocol": PROTOCOL_ID, "provider": provider,
+                      "segments_sha256": segments_sha256, "source_revision_id": source_revision_id,
                       "dictionary_sha256": dictionary_sha256, "accepted_dictionary_warnings": sorted(accepted), "prompt_sha256": sha256_text(prompt),
                       "engine_sha256": engine_sha256, "model_sha256": model_sha256,
                       "parameters": {key: params[key] for key in ("batch_size", "context_size", "gpu_layers", "temperature", "top_p", "use_native_dictionaries", "native_prompt_mode")}})
 
 
+def _remember_names(cues: list[dict], completed: dict, loaded: dict, known: dict) -> None:
+    """Learn only a name or honorific that was translated as its own phrase."""
+    for cue in cues:
+        entry = completed.get(cue["cue_id"])
+        if not entry:
+            continue
+        processed = postprocess(cue, entry["raw_text"], loaded)
+        if set(processed["flags"]) & (set(STRUCTURAL_REVIEW_REASONS) | {"TRANSLATION_JAPANESE_PRESENT"}):
+            continue
+        source = [part.strip() for part in _PHRASE_BREAK.split(cue["pre_text"]) if part.strip()]
+        target = [part.strip() for part in _PHRASE_BREAK.split(processed["target_text"]) if part.strip()]
+        if len(source) != len(target):
+            continue
+        for left, right in zip(source, target):
+            if left not in loaded["glossary"] and _NAME_ONLY.fullmatch(left) and re.fullmatch(r"[\u3400-\u9fff·]+", right):
+                known.setdefault(left, {"target": right, "first_index": cue["index"]})
+
+
 def translate(request: dict, *, runtime: TranslationRuntime) -> dict:
     """TranslationRequest -> {translations_ref, checkpoint_ref, raw_exchange_refs, issues} (plan 6.8)."""
     from subtitle_axis_align import normalize_text
-    from voice_dictionary import native_glossary_prompt
+    from voice_dictionary import NativeDictionaryEntry, native_glossary_prompt
     require_record("TranslationRequest", request)
     snapshot = request["config_snapshot"]
     settings = snapshot["engine_settings"].get("translation") if isinstance(snapshot["engine_settings"].get("translation"), dict) else {}
     params = effective_parameters(settings)
+    provider = selected_provider(settings)
     segments_path = safe_join(Path(runtime.project_dir), request["segments_ref"]["path"])
     if not segments_path.is_file() or sha256_bytes(segments_path.read_bytes()) != request["segments_ref"]["sha256"]:
         raise ContractError("ARTIFACT_CHANGED", "the segments file differs from the reference in the translation request", details={"path": str(segments_path)})
     segment_set = load_record("SegmentSet", segments_path)
     if segment_set["source_revision_id"] != request["source_revision_id"]:
         raise ContractError("TRANSLATION_IDENTITY_ERROR", "segments belong to another source revision", details={"expected": request["source_revision_id"], "found": segment_set["source_revision_id"]})
-    engine = runtime.resources.get("translation_engine")
-    model = runtime.resources.get("translation_model")
-    if engine is None or model is None:
-        raise ContractError("RESOURCE_MISSING", "translation needs the translation_engine and translation_model roles; no server was started",
-                            details={"missing": [role for role, value in (("translation_engine", engine), ("translation_model", model)) if value is None]})
-    executable = _resource_file(engine, ("llama-server.exe", "llama-server", "server.exe"))
-    model_path = _resource_file(model, ("Sakura-Galtransl-7B-v3.7.gguf",))
+    external = provider == "deepseek"
+    if external:
+        engine_ref, model_ref = remote_reference("deepseek-api"), remote_reference(DEEPSEEK_MODEL)
+        model_name = DEEPSEEK_MODEL
+    else:
+        engine = runtime.resources.get("translation_engine")
+        model = runtime.resources.get("translation_model")
+        if engine is None or model is None:
+            raise ContractError("RESOURCE_MISSING", "translation needs the translation_engine and translation_model roles; no server was started",
+                                details={"missing": [role for role, value in (("translation_engine", engine), ("translation_model", model)) if value is None]})
+        executable = _resource_file(engine, ("llama-server.exe", "llama-server", "server.exe"))
+        model_path = _resource_file(model, ("Sakura-Galtransl-7B-v3.7.gguf",))
+        engine_ref, model_ref = engine["resource_ref"], model["resource_ref"]
+        model_name = model_path.name
     if snapshot["dictionary_revision_id"] == "none":
         raise ContractError("INPUT_MISSING", "this request has no dictionary revision; submit creates one from the dictionary settings", details={"dictionary_revision_id": "none"})
     loaded = dictionary.load_for_translation(runtime.data_root, snapshot["dictionary_revision_id"], accepted_ids=snapshot["accepted_dictionary_warnings"], settings=settings)
     sig = translation_signature(segments_sha256=request["segments_ref"]["sha256"], source_revision_id=request["source_revision_id"], dictionary_sha256=loaded["content_sha256"],
-                                accepted=snapshot["accepted_dictionary_warnings"], prompt=loaded["prompt"], engine_sha256=engine["resource_ref"]["content_sha256"],
-                                model_sha256=model["resource_ref"]["content_sha256"], params=params)
+                                accepted=snapshot["accepted_dictionary_warnings"], prompt=loaded["prompt"], engine_sha256=engine_ref["content_sha256"],
+                                model_sha256=model_ref["content_sha256"], params=params, provider=provider)
     out = Path(runtime.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     segments = segment_set["segments"]
@@ -619,10 +787,14 @@ def translate(request: dict, *, runtime: TranslationRuntime) -> dict:
     pending = [cue for cue in cues if cue["cue_id"] not in completed]
     runtime.emit({"event": "translation_started", "cues": len(cues), "resumed": len(completed), "pending": len(pending), "signature": sig})
     server_logs = out / "server"
+    known = {}
+    _remember_names(cues, completed, loaded, known)
     if pending:
         by_id = {cue["index"]: cue for cue in cues}
-        with OwnedServer(executable=executable, model=model_path, params=params, log_dir=server_logs, runtime=runtime, engine_ref=engine["resource_ref"],
-                         model_ref=model["resource_ref"], startup_timeout=settings.get("startup_timeout_seconds")) as server, Transport(runtime) as transport:
+        external_key = require_key(runtime.data_root) if external else None
+        server_context = nullcontext() if external else OwnedServer(executable=executable, model=model_path, params=params,
+                         log_dir=server_logs, runtime=runtime, engine_ref=engine_ref, model_ref=model_ref, startup_timeout=settings.get("startup_timeout_seconds"))
+        with server_context as server, Transport(runtime, external_key=external_key) as transport:
             batch_size = params["batch_size"]
             for offset in range(0, len(pending), batch_size):
                 current = pending[offset:offset + batch_size]
@@ -631,10 +803,14 @@ def translate(request: dict, *, runtime: TranslationRuntime) -> dict:
                 batch_reference_text = batch_source_text + "\n" + "\n".join(str(parent["text"]) for item in batch for parent in item["context"])
                 required = native_glossary_prompt(loaded["required_glossary_entries"], batch_reference_text)
                 native = native_glossary_prompt(loaded["gpt"], batch_reference_text, excluded_sources=set(loaded["glossary"]))
-                glossary_text = "\n".join(section for section in (required, native) if section)
+                remembered = native_glossary_prompt([NativeDictionaryEntry(term, entry["target"]) for term, entry in known.items()],
+                                                     batch_reference_text, excluded_sources=set(loaded["glossary"]) | {entry.source for entry in loaded["gpt"]})
+                glossary_text = "\n".join(section for section in (required, native, remembered) if section)
                 runtime.emit({"event": "translation_batch", "ids": [item["id"] for item in batch], "completed": len(checkpoint.completed(segments)), "total": len(cues)})
-                _translate_batch(batch, by_id=by_id, transport=transport, checkpoint=checkpoint, endpoint=server.endpoint, model_name=model_path.name,
-                                 system_prompt=loaded["prompt"], params=params, glossary_text=glossary_text, runtime=runtime, stats=stats)
+                _translate_batch(batch, by_id=by_id, transport=transport, checkpoint=checkpoint,
+                                 endpoint=DEEPSEEK_ENDPOINT if external else server.endpoint, model_name=model_name,
+                                 system_prompt=loaded["prompt"], params=params, glossary_text=glossary_text, runtime=runtime, stats=stats, external=external)
+                _remember_names(current, checkpoint.completed(current), loaded, known)
         completed = checkpoint.completed(segments)
     missing = [cue["cue_id"] for cue in cues if cue["cue_id"] not in completed]
     if missing:
@@ -652,6 +828,11 @@ def translate(request: dict, *, runtime: TranslationRuntime) -> dict:
     for cue in cues:
         entry = completed[cue["cue_id"]]
         processed = postprocess(cue, entry["raw_text"], loaded)
+        mismatch = [dict(source=term, **item) for term, item in known.items() if item["first_index"] < cue["index"] and
+                    term in cue["pre_text"] and item["target"] not in processed["target_text"]]
+        if mismatch:
+            processed["flags"] = sorted(set(processed["flags"]) | {"TRANSLATION_TERM_INCONSISTENT", "CHECK"})
+            processed["trace"]["inconsistent_terms"] = mismatch
         if not processed["target_text"].strip():
             empty_targets.append(cue["cue_id"])
         exchange = out / entry["exchange"]
@@ -659,7 +840,7 @@ def translate(request: dict, *, runtime: TranslationRuntime) -> dict:
                                  "mapping": entry["mapping"], "exchange": entry["exchange"], **processed["trace"]}
         records.append({"cue_id": cue["cue_id"], "source_revision_id": request["source_revision_id"], "source_text_sha256": sha256_text(cue["source_text"]),
                         "target_text": processed["target_text"], "request_ref": artifact_ref(out, exchange / "request.json"),
-                        "raw_response_ref": artifact_ref(out, exchange / "response.body"), "engine_ref": engine["resource_ref"], "model_ref": model["resource_ref"],
+                        "raw_response_ref": artifact_ref(out, exchange / "response.body"), "engine_ref": engine_ref, "model_ref": model_ref,
                         "dictionary_revision_id": snapshot["dictionary_revision_id"], "prompt_sha256": entry["prompt_sha256"], "postprocess_trace_ref": None,
                         "flags": processed["flags"]})
     if empty_targets:
@@ -685,8 +866,9 @@ def translate(request: dict, *, runtime: TranslationRuntime) -> dict:
         issues.append({"code": "TRANSLATION_EMPTY_SOURCE", "severity": "WARNING", "message": "the source revision has no cues; no model server was started", "details": {}})
     translation_set = require_record("TranslationSet", {
         "schema_version": SCHEMA_VERSION, "source_revision_id": request["source_revision_id"], "translation_signature": sig, "dictionary_revision_id": snapshot["dictionary_revision_id"],
-        "engine_ref": engine["resource_ref"], "model_ref": model["resource_ref"], "parameters": params, "status": "EMPTY" if not records else "OK", "records": records,
-        "extensions": {"adapter_version": TRANSLATION_ADAPTER_VERSION, "protocol": PROTOCOL_ID, "model_name": model_path.name, "prompt_sha256": sha256_text(loaded["prompt"]),
+        "engine_ref": engine_ref, "model_ref": model_ref, "parameters": params, "status": "EMPTY" if not records else "OK", "records": records,
+        "extensions": {"adapter_version": TRANSLATION_ADAPTER_VERSION, "protocol": PROTOCOL_ID, "model_name": model_name, "prompt_sha256": sha256_text(loaded["prompt"]),
+                       "provider": provider, "learned_names": known,
                        "prompt_mode": loaded["prompt_mode"], "dictionary_content_sha256": loaded["content_sha256"], "entry_counts": loaded["diagnostics"]["entry_counts"],
                        "stats": stats, "flag_counts": flag_counts, "run_id": request["run_id"], "created_at": utc_now()},
     })

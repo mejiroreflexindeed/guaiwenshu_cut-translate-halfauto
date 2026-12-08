@@ -27,13 +27,15 @@ from typing import Any
 from urllib.parse import quote
 
 from upgrade.contracts import HUMAN_STATUSES, SCHEMA_VERSION, SCOPES, new_id, require_record, sha256_text, utc_now
+from upgrade.source import TIMING_REVIEW_MS
+from upgrade.translation import STRUCTURAL_REVIEW_REASONS
 
 BOUNDS_TOLERANCE_MS = {"srt": 1, "ass": 10}      # QC03: format quantisation only; the written value is kept
 REQUIRED_SCOPES = {"srt": ("text", "timing"), "ass": ("text", "timing", "style")}   # plan 3.3: what REVIEWED needs
 HARD_RULES = ("QC01_PARSE", "QC02_TIME", "QC03_BOUNDS", "QC04_IDENTITY", "QC05_COVERAGE", "QC06_ORDER", "QC17_TRANSLATION", "QC21_MEDIA_BINDING")
 MAX_LISTED = 20                                    # ids listed inside one summary issue; the count is always exact
 MAX_PAIR_ISSUES = 500                              # QC09/QC13 itemise at most this many pairs; the summary carries the exact total
-QUALITY_RULES_VERSION = 2                          # implementation version of this rule table (W04/W05 gate = 1)
+QUALITY_RULES_VERSION = 4                          # implementation version of this rule table (W04/W05 gate = 1)
 
 # Score kinds a threshold is registered for (plan 11.2 QC10/QC11). Any other kind is reported as unknown, never thresholded.
 OCR_SCORE_KINDS = ("ocr_confidence_0_1",)          # a 0..1 value where higher means more reliable; raw, not calibrated
@@ -42,14 +44,14 @@ SOURCE_CONFLICT_FLAGS = ("TEXT_CONFLICT", "TEXT_ALIGNMENT_AMBIGUOUS", "VISUAL_MA
 WORD_CLOCK_FLAGS = ("WORD_CLOCK_REJECTED", "WORD_TIMING_MISSING", "WORD_TIMING_GAPS", "NATIVE_TIME_COORDINATES_CONFLICT")
 WORD_CLOCK_TIMING_SOURCES = ("speech_parent_unresolved", "speech_forced_boundaries")
 UNCERTAIN_SEGMENT_FLAGS = ("AMBIGUOUS_TEXT_OCCURRENCE", "UNMAPPED_SPEECH", "VISUAL_TEXT_MISSING", "VISUAL_ONLY")
-TERM_FLAGS = ("TRANSLATION_TERM_MISSING", "TRANSLATION_JAPANESE_PRESENT")
+TERM_FLAGS = ("TRANSLATION_TERM_MISSING", "TRANSLATION_JAPANESE_PRESENT", "TRANSLATION_TERM_INCONSISTENT")
 ROLE_LABELS = {"speech": "语音", "screen": "画面文字", "mixed": "语音+画面", "unknown": "未知"}
 
 # rule id -> (short title, what the rule means); shown in review.html (plan 11.3 "规则说明")
 RULES = {
     "QC01_PARSE": ("无法完整解析", "字幕块或事件无法完整解析、编码未知，或 Dialogue 字段不足。原文件按原字节保留。"),
     "QC02_TIME": ("时间不成立", "开始时间小于 0、结束不晚于开始，或时间不是规范的整数毫秒。程序不补时长，也不取绝对值。"),
-    "QC03_BOUNDS": ("超出视频时长", "字幕时间超出所绑定视频的范围（SRT 容差 1 毫秒；ASS 容差 10 毫秒，只用于格式量化）。不会钳到片尾，也不削去文字。"),
+    "QC03_BOUNDS": ("超出视频时长", "自动生成时，仍能显示且超出片尾不足 1 秒的字幕会收至视频末尾。文件回读和人工稿继续使用格式精度（SRT 1 毫秒，ASS 10 毫秒）。"),
     "QC04_IDENTITY": ("身份不一致", "内部编号重复、译文与原文版本不匹配、原文哈希或输出清单不一致。陈旧缓存和错配会被拒绝。"),
     "QC05_COVERAGE": ("原文覆盖不完整", "机器分段后，识别原文里有非空白字符没有归属到任何字幕，或被重复归属。需要修分段，不能靠删原文通过。"),
     "QC06_ORDER": ("编号或顺序", "机器字幕的编号不连续或没有按时间排序属于错误；人工文件的编号、顺序变化只作说明，原文件保留。"),
@@ -60,7 +62,7 @@ RULES = {
     "QC11_ASR_SCORE": ("语音识别分数偏低", "Whisper 词元概率低于提示值（默认 0.50）。只在后端真实给出这个字段时才判断。"),
     "QC12_SCORE_UNKNOWN": ("没有可解释的识别分数", "这次识别没有提供可解释的分数。按后端汇总说明一次，不给每条字幕编造分数。"),
     "QC13_OCR_CONTINUITY": ("画面文字可能闪烁或逐字出现", "相邻两段画面文字相同或互为前缀，且间隔不超过提示值（默认 200 毫秒）。不自动合并，可导出边界帧查看。"),
-    "QC14_SOURCE_CONFLICT": ("画面文字与语音不一致", "画面文字（OCR）和语音识别（ASR）对不上，或对应关系有歧义。两栏并列显示，程序不判断谁正确。"),
+    "QC14_SOURCE_CONFLICT": ("画面与语音有差异", "画面文字与语音对应有歧义，或可对应的同一段内容起止时间同向相差至少 1 秒。可对照两路证据复核。"),
     "QC15_WORD_CLOCK": ("字词时间不可靠", "语音识别的原生字词时间被拒、缺失，或用整句时间代替了精确字词时间。显示实际采用的时间来源。"),
     "QC16_ACTIVITY_GAP": ("可能漏识别的语音段", "语音活动区间内有不短于提示值（默认 1000 毫秒）的一段没有语音字幕覆盖。没有活动证据时只说明未知，不宣称检测完备。"),
     "QC17_TRANSLATION": ("译文不完整", "译文与原文的行或编号不一致、响应未结束，或非空原文对应了空译文。不接收半成品。"),
@@ -510,8 +512,31 @@ def _source_columns(segment: dict, parents: dict, visual: dict) -> dict:
 def _source_conflicts(revision_id: str, segment_set: dict) -> list[dict]:
     parents = {parent["id"]: parent for parent in segment_set["parents"]}
     visual = {event["id"]: event for event in segment_set["visual_events"]}
+    offsets = {item["cue_id"]: item for item in segment_set["extensions"].get("matched_timing_offsets", [])}
+    corrections = {item["cue_id"]: item for item in segment_set["extensions"].get("source_corrections", [])}
+    suggestions = {item["cue_id"]: item["suggestions"] for item in segment_set["extensions"].get("reading_suggestions", [])}
     issues = []
     for segment in segment_set["segments"]:
+        correction = corrections.get(segment["cue_id"])
+        if correction:
+            issues.append(make_issue(revision_id, "QC14_SOURCE_CONFLICT", "INFO", "已用对应画面文字修正日文写法",
+                                     recommended="对照改动前后，尤其留意专名", cue_ids=[segment["cue_id"]],
+                                     start_ms=segment["start_ms"], end_ms=segment["end_ms"], source_refs=_segment_source_ref(segment).split(),
+                                     observed={"source_from_visual": correction}))
+        alternatives = suggestions.get(segment["cue_id"])
+        if alternatives:
+            pairs = "、".join(f"{pair['before']} → {pair['after']}" for pair in alternatives)
+            issues.append(make_issue(revision_id, "QC14_SOURCE_CONFLICT", "INFO", f"画面有同音写法可核对（{pairs}）",
+                                     recommended="听音并结合上下文确认意思", cue_ids=[segment["cue_id"]],
+                                     start_ms=segment["start_ms"], end_ms=segment["end_ms"],
+                                     source_refs=_segment_source_ref(segment).split(), observed={"reading_suggestions": alternatives}))
+        offset = offsets.get(segment["cue_id"])
+        if offset:
+            issues.append(make_issue(revision_id, "QC14_SOURCE_CONFLICT", "WARNING",
+                                     f"同一段文字的画面边界比语音{'早' if offset['start_delta_ms'] < 0 else '晚'}至少 1 秒",
+                                     recommended="播放这一段，对照画面和发声决定字幕起止时间", cue_ids=[segment["cue_id"]],
+                                     start_ms=segment["start_ms"], end_ms=segment["end_ms"], source_refs=_segment_source_ref(segment).split(),
+                                     observed={**offset, **_source_columns(segment, parents, visual)}, threshold={"review_from_ms": TIMING_REVIEW_MS}))
         flags = [flag for flag in SOURCE_CONFLICT_FLAGS if flag in segment["flags"]]
         if not flags:
             continue
@@ -598,6 +623,9 @@ def _terms(revision_id: str, segments: dict, translation_set: dict, trace: dict 
             parts.append("词典要求的译名没有出现在译文里" + (f"：{'、'.join(missing)}" if missing else ""))
         if "TRANSLATION_JAPANESE_PRESENT" in flags:
             parts.append("译文里残留日文假名")
+        if "TRANSLATION_TERM_INCONSISTENT" in flags:
+            expected = "、".join(f"{row['source']} 先前译作 {row['target']}" for row in detail.get("inconsistent_terms", []))
+            parts.append("同一术语的译名可能不一致" + (f"（{expected}）" if expected else ""))
         issues.append(make_issue(revision_id, "QC18_TERMS", "WARNING", "；".join(parts) + f"。译文：“{record['target_text']}”",
                                  recommended="请人工改定这句译文，或在词典/例外表里登记后重新翻译；程序不会在句尾补词", cue_ids=[record["cue_id"]],
                                  start_ms=segment["start_ms"] if segment else None, end_ms=segment["end_ms"] if segment else None,
@@ -621,17 +649,25 @@ def _uncertain(revision_id: str, segment_set: dict | None, translation_set: dict
     issues = []
     for cue_id, flags in flagged.items():
         segment = by_id.get(cue_id)
-        text = "；".join(_UNCERTAIN_TEXT.get(flag, f"带有待检查标记 {flag}") for flag in flags)
+        required_review = any(flag in STRUCTURAL_REVIEW_REASONS for flag in flags)
+        text = "；".join(STRUCTURAL_REVIEW_REASONS.get(flag, _UNCERTAIN_TEXT.get(flag, f"带有待检查标记 {flag}")) for flag in flags)
         issues.append(make_issue(revision_id, "QC19_UNCERTAIN", "WARNING", text + (f"。源文：“{segment['source_text']}”" if segment else ""),
                                  recommended="请对照视频人工确认这条字幕；程序不会自动续写或补全", cue_ids=[cue_id], start_ms=segment["start_ms"] if segment else None,
                                  end_ms=segment["end_ms"] if segment else None, source_refs=_segment_source_ref(segment).split() if segment else [],
-                                 observed={"flags": flags, "source_text": segment["source_text"] if segment else None}))
+                                 observed={"flags": flags, "required_review": required_review, "source_text": segment["source_text"] if segment else None}))
     if mode_fact:
         visual_only = [segment["cue_id"] for segment in segments if "VISUAL_ONLY" in segment["flags"]]
         if visual_only:
             issues.append(make_issue(revision_id, "QC19_UNCERTAIN", "INFO", f"这次用的是“只识别画面文字”模式：{len(visual_only)} 条字幕全部只来自画面文字，没有和语音对照。这是所选模式本身的结果，不逐条提示",
                                      recommended="画面文字的识别结果请照常人工检查", cue_ids=_listed(visual_only), observed={"code": "VISUAL_ONLY_MODE", "count": len(visual_only)}))
     return issues
+
+
+def required_translation_review(report: dict) -> list[str]:
+    """Cue IDs whose translation needs confirmation before a machine draft is burned."""
+    return list(dict.fromkeys(cue for issue in report.get("issues", [])
+                              if issue["rule_id"] == "QC19_UNCERTAIN" and issue["observed"].get("required_review")
+                              for cue in issue["cue_ids"]))
 
 
 # --------------------------------------------------------------------------- QC21 / QC22: checks that only exist when something is exported
@@ -716,6 +752,12 @@ def evaluate(quality_input: dict) -> dict:
     if media_record is not None:
         tolerance = extensions.get("bounds_tolerance_ms")
         issues += _bounds(revision_id, view, media_record, BOUNDS_TOLERANCE_MS[view["format"]] if tolerance is None else int(tolerance))
+        if machine_source and not human_file:
+            for adjustment in segment_set["extensions"].get("tail_adjustments", []):
+                issues.append(make_issue(revision_id, "QC03_BOUNDS", "INFO",
+                                         f"机器字幕原先超出片尾 {adjustment['beyond_ms']} 毫秒，已收至视频末尾",
+                                         recommended="无需处理", cue_ids=[adjustment["cue_id"]], start_ms=adjustment["start_ms"],
+                                         end_ms=adjustment["media_duration_ms"], observed=adjustment, threshold={"review_from_ms": TIMING_REVIEW_MS}))
         scope.ran("QC03_BOUNDS")
         if extensions.get("target_media_id"):
             issues += _media_binding(revision_id, media_record, extensions["target_media_id"])

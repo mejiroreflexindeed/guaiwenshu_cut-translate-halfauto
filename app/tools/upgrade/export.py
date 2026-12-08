@@ -553,6 +553,12 @@ def run_export(job: dict) -> dict:
     if request["include_media"] and kind != "subtitles":
         raise ContractError("CONFIG_UNSUPPORTED_COMMAND", "--include-media only applies to subtitle exports")
     formats = choose_formats(revision, kind, job.get("format"))
+    if kind == "mp4_burn" and revision["kind"] == "machine":
+        cues = quality.required_translation_review(report)
+        confirmation = revision["confirmations"].get(formats[0], {})
+        if cues and "text" not in confirmation.get("confirmed_scopes", []):
+            raise ContractError("NEEDS_SELECTION", "有明显异常的译文需要先校对，字幕文件仍可导出",
+                                details={"kind": "translation_review", "cue_ids": cues})
     if convert_to and convert_to in formats and len(formats) == 1:
         raise ContractError("CONFIG_UNSUPPORTED_COMMAND", f"the revision file already is {convert_to}; nothing to convert")
     destination = Path(request["destination_root"])
@@ -564,7 +570,7 @@ def run_export(job: dict) -> dict:
         export_issues = [issue for check in result["font_checks"] for issue in quality.export_issues(request["revision_id"], font_check=check)]
         snapshot = {"revision_quality_sha256": sha256_bytes(quality_bytes), "structural_status": report["structural_status"], "issue_counts": _issue_counts(report),
                     "files": [{key: value for key, value in item.items() if key != "sha256"} for item in result["files"]], "export_issues": export_issues,
-                    "note": "warnings do not block an export; only a user confirmation of these exact bytes counts as reviewed"}
+                    "note": "translation review can gate burning a machine draft; reviewed status binds the exact subtitle bytes"}
         names = [item["file"] for item in result["files"]]
         manifest = require_record("ExportManifest", {
             **request, "subtitle_input_ref": artifact_ref(pending, pending / result["subtitle_input"]),

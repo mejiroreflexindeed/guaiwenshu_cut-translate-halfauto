@@ -126,14 +126,24 @@ def _refs(base: Path, directory: Path) -> list[dict]:
 
 # --------------------------------------------------------------------------- speech (whisper.cpp)
 
+def whisper_initial_prompt(title: str) -> str:
+    """A short spelling seed for this video, kept outside the transcript."""
+    names = "サトノダイヤモンド、ファインモーション、メジロアルダン、メジロラモーヌ、駿川たづな、メジロ家、トレセン学園"
+    title = " ".join(title.split()).replace("\0", "")[:160]
+    return "。".join(part for part in (title, names) if part)
+
+
 def whisper_argv(*, model: Path, language: str, audio: Path, output_base: Path, word_timestamps: bool, dtw_model: str | None,
-                 vad_model: Path | None) -> list[str]:
-    """The legacy command line, unchanged in order and content (plan 8.1)."""
+                 vad_model: Path | None, prompt: str = "") -> list[str]:
+    """Build the recognition arguments, including Whisper's own progress output."""
     argv = ["-m", str(model), "-osrt", "-l", language, str(audio), "-of", str(output_base)]
     if word_timestamps:
         argv += ["-ojf", "-dtw", str(dtw_model)]
     if vad_model is not None:
         argv += ["--vad", "--vad-model", str(vad_model)]
+    if prompt:
+        argv += ["--prompt", prompt]
+    argv.append("--print-progress")
     return argv
 
 
@@ -246,6 +256,7 @@ def _recognize_speech(request: dict, runtime: RecognitionRuntime) -> tuple[dict,
     executable = _resource_file(engine, ("whisper-cli.exe", "whisper-cli"))
     model_path = _resource_file(model, ("ggml-large-v3.bin",))
     language = str(settings.get("language", "ja"))
+    prompt = str(settings.get("prompt") or "")
     vad_enabled = bool(settings.get("vad", True))
     word_timestamps = bool(settings.get("word_timestamps", True))
     dtw_model = str(settings.get("dtw_model", "") or "").strip() or ("large.v3" if "large-v3" in model_path.name.lower() else "")
@@ -270,7 +281,8 @@ def _recognize_speech(request: dict, runtime: RecognitionRuntime) -> tuple[dict,
 
         def argv_for(with_vad: bool) -> Callable[[Path], list[str]]:
             return lambda base: whisper_argv(model=model_path, language=language, audio=staged_audio, output_base=base,
-                                             word_timestamps=word_timestamps, dtw_model=dtw_model, vad_model=vad_path if with_vad else None)
+                                             word_timestamps=word_timestamps, dtw_model=dtw_model, vad_model=vad_path if with_vad else None,
+                                             prompt=prompt)
 
         first_label = "vad" if vad_enabled else "no_vad"
         first = _whisper_attempt(first_label, executable=executable, argv_for=argv_for(vad_enabled), staging=staging, attempt_dir=out / first_label,
@@ -355,7 +367,7 @@ def _recognize_speech(request: dict, runtime: RecognitionRuntime) -> tuple[dict,
         "extensions": {
             "adapter_version": ADAPTER_VERSION, "selected_attempt": selected["label"], "attempts": [_attempt_summary(a) for a in attempts],
             "native_clock_recovery": recovery, "vad": vad_enabled, "vad_model_ref": vad_resource["resource_ref"] if vad_resource else None,
-            "word_timestamps": word_timestamps, "dtw_model": dtw_model or None,
+            "word_timestamps": word_timestamps, "dtw_model": dtw_model or None, "initial_prompt": prompt or None,
             "timestamp_kind": "whisper_cpp_token_offsets" if word_timestamps else None,
             "word_timing_status": word_evidence["timing_evidence_status"] if word_evidence else ("not_requested" if not word_timestamps else "unavailable"),
             "rejected_word_clocks": rejected, "score_aggregation": "min_lexical_token_p", "asr_empty": selected["empty"],

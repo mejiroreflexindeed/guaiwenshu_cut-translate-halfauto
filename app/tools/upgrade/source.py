@@ -20,11 +20,13 @@ from pathlib import Path
 from typing import Any
 
 from upgrade.contracts import ContractError, SCHEMA_VERSION, load_record, new_id, parse_json_text, require_record, sha256_text, utc_now
+from upgrade.ocr_corrections import correct_spelling, is_game_interface, is_store_download_card
 from upgrade.storage import artifact_ref, atomic_write_bytes, atomic_write_text, begin_pending, commit_pending, render_json, safe_join, verify_committed
-from upgrade.subtitles import render_srt_bytes
+from upgrade.subtitles import ass_centiseconds, render_srt_bytes
 
-SOURCE_ADAPTER_VERSION = 1
+SOURCE_ADAPTER_VERSION = 3
 BOUNDS_TOLERANCE_MS = 1        # QC03: canonical millisecond values may exceed the media end by at most 1 ms
+TIMING_REVIEW_MS = 1000
 SOURCE_SUBTITLE_NAME = "source.ja.srt"
 SEGMENTS_NAME = "segments.json"
 V8_RECORDS_NAME = "segments.v8.json"
@@ -59,6 +61,14 @@ def visual_cues(evidence: dict) -> list:
     """VisualEvidence events -> legacy ``Cue`` list in ordinal order (placeholder events already carry an empty text)."""
     from subtitle_axis_align import Cue
     return [Cue(event["start_ms"], event["end_ms"], event["text"], event["ordinal"] + 1) for event in sorted(evidence["events"], key=lambda e: e["ordinal"])]
+
+
+def closing_store_cards(speech: dict, visual: dict, duration_ms: int) -> list[str]:
+    """Only trailing store/legal boilerplate, after all identified speech. Raw OCR stays in the reference track."""
+    if not speech["parents"]:
+        return []
+    earliest = max(duration_ms - 10000, max(parent["end_ms"] for parent in speech["parents"]))
+    return [e["id"] for e in visual["events"] if e["start_ms"] >= earliest and is_store_download_card(e["text"])]
 
 
 def legacy_arguments(recognition_mode: str, timing_mode: str, speech_evidence: dict | None, visual_evidence: dict | None) -> dict:
@@ -128,8 +138,49 @@ def check_bounds(segments: list[dict], duration_ms: int, *, tolerance_ms: int = 
             for segment in segments if segment["end_ms"] > duration_ms + tolerance_ms]
 
 
+def _trim_machine_tail(segments: list[dict], duration_ms: int) -> list[dict]:
+    """Fit small machine timing overruns to the video while retaining the original clock."""
+    adjustments, out_of_bounds = [], []
+    for segment in segments:
+        overrun = segment["end_ms"] - duration_ms
+        if overrun <= 0:
+            continue
+        evidence = {key: segment[key] for key in ("cue_id", "index", "start_ms", "end_ms")}
+        evidence.update(media_duration_ms=duration_ms, beyond_ms=overrun)
+        if overrun >= TIMING_REVIEW_MS or ass_centiseconds(segment["start_ms"]) >= ass_centiseconds(duration_ms):
+            out_of_bounds.append(evidence)
+        else:
+            segment["end_ms"] = duration_ms
+            adjustments.append(evidence)
+    if out_of_bounds:
+        raise ContractError("SUBTITLE_INVALID", "source cues extend too far or have no visible interval (QC03_BOUNDS)",
+                            details={"kind": "bounds", "rule_id": "QC03_BOUNDS",
+                                     "cues": out_of_bounds, "review_from_ms": TIMING_REVIEW_MS})
+    return adjustments
+
+
+def _matched_timing_offsets(records: dict) -> list[dict]:
+    """Flag an entire matching OCR page shifted relative to speech with known boundaries."""
+    from subtitle_segments import range_timing
+
+    pages = {page["id"]: page for page in records["visual_events"]}
+    parents = {parent["id"]: parent for parent in records["parents"]}
+    offsets = []
+    for item in records["segments"]:
+        if len(item["visual_ids"]) != 1 or not item["source_ranges"] or "CHECK" in item["flags"]:
+            continue
+        page = pages[item["visual_ids"][0]]
+        start_delta = page["start_ms"] - item["speech_start_ms"]
+        end_delta = page["end_ms"] - item["speech_end_ms"]
+        same_direction = min(start_delta, end_delta) >= TIMING_REVIEW_MS or max(start_delta, end_delta) <= -TIMING_REVIEW_MS
+        if same_direction and all(range_timing(parents[span["parent_id"]], span["char_start"], span["char_end"])[2]
+                                  for span in item["source_ranges"]):
+            offsets.append({"cue_id": f"cue-{item['index']:06d}", "start_delta_ms": start_delta, "end_delta_ms": end_delta})
+    return offsets
+
+
 def build_source(*, recognition_mode: str, timing_mode: str, speech_evidence: dict | None, visual_evidence: dict | None, duration_ms: int) -> dict:
-    """Run the v8 algorithm for the mode and convert its result. Returns {records (v8, verbatim), converted, status, needs_review}."""
+    """Run v8 and preserve its records alongside the canonical segments and timing diagnostics."""
     from subtitle_axis_align import normalize_text
     from subtitle_segments import SEGMENTATION_VERSION, audit_segment_records, build_segments
     if recognition_mode == "visual_only":
@@ -137,6 +188,13 @@ def build_source(*, recognition_mode: str, timing_mode: str, speech_evidence: di
     if recognition_mode == "speech_only":
         visual_evidence = None
     arguments = legacy_arguments(recognition_mode, timing_mode, speech_evidence, visual_evidence)
+    ignored_ui = []
+    if recognition_mode == "combined" and visual_evidence:
+        cards = set(closing_store_cards(speech_evidence, visual_evidence, duration_ms)) if speech_evidence else set()
+        ignored = [event for event in visual_evidence["events"] if event["id"] in cards or is_game_interface(event["text"])]
+        ignored_ui = [event["id"] for event in ignored]
+        ordinals = {event["ordinal"] + 1 for event in ignored}
+        arguments["visual"] = [cue for cue in arguments["visual"] if cue.index not in ordinals]
     try:
         records = build_segments(arguments["speech"], arguments["visual"], arguments["word_times"], arguments["mode"])
         audit_segment_records(records)
@@ -147,12 +205,27 @@ def build_source(*, recognition_mode: str, timing_mode: str, speech_evidence: di
     blank = [segment["cue_id"] for segment in converted["segments"] if not normalize_text(segment["source_text"])]
     if blank:
         raise ContractError("SUBTITLE_INVALID", "a source segment has no visible text", details={"kind": "empty_source_text", "cue_ids": blank})
-    beyond = check_bounds(converted["segments"], duration_ms)
-    if beyond:
-        raise ContractError("SUBTITLE_INVALID", f"{len(beyond)} source cue(s) end after the media; values are kept, nothing is clamped (QC03_BOUNDS)",
-                            details={"kind": "bounds", "rule_id": "QC03_BOUNDS", "cues": beyond, "tolerance_ms": BOUNDS_TOLERANCE_MS})
+    adjustments = _trim_machine_tail(converted["segments"], duration_ms)
+    offsets = _matched_timing_offsets(records)
+    corrections, reading_suggestions = [], []
+    if recognition_mode == "combined":
+        visual_by_id = {event["id"]: event["text"] for event in converted["visual_events"]}
+        for segment in converted["segments"]:
+            if segment["role"] != "mixed" or len(segment["visual_ids"]) != 1:
+                continue
+            before = segment["source_text"]
+            visual = visual_by_id[segment["visual_ids"][0]]
+            after, changes, suggestions = correct_spelling(before, visual)
+            if suggestions:
+                reading_suggestions.append({"cue_id": segment["cue_id"], "suggestions": suggestions})
+            if changes and before != after:
+                segment["source_text"] = after
+                segment["flags"] = sorted(set(segment["flags"]) | {"SOURCE_FROM_VISUAL"})
+                corrections.append({"cue_id": segment["cue_id"], "speech": before, "visual": visual, "result": after, "changes": changes})
     return {"records": records, "converted": converted, "status": "EMPTY" if not converted["segments"] else "OK",
-            "needs_review": records["needs_review"], "segmentation_version": SEGMENTATION_VERSION, "v8_mode": arguments["mode"]}
+            "needs_review": records["needs_review"] or bool(offsets), "segmentation_version": SEGMENTATION_VERSION, "v8_mode": arguments["mode"],
+            "tail_adjustments": adjustments, "matched_timing_offsets": offsets, "source_corrections": corrections,
+            "reading_suggestions": reading_suggestions, "ignored_interface_events": ignored_ui}
 
 
 # --------------------------------------------------------------------------- files
@@ -221,6 +294,9 @@ def commit_source_revision(*, project_dir: Path, project_id: str, media_id: str,
         "visual_events": converted["visual_events"], "unresolved_visual_events": converted["unresolved_visual_events"], "coverage": converted["coverage"],
         "extensions": {"segmentation_version": built["segmentation_version"], "adapter_version": SOURCE_ADAPTER_VERSION, "v8_mode": built["v8_mode"],
                        "needs_review": built["needs_review"], "run_id": run_id, "text_alignment": built["records"].get("text_alignment"),
+                       "tail_adjustments": built["tail_adjustments"], "matched_timing_offsets": built["matched_timing_offsets"],
+                       "source_corrections": built["source_corrections"], "reading_suggestions": built["reading_suggestions"],
+                       "ignored_interface_events": built["ignored_interface_events"],
                        "source_conflict_cue_ids": [segment["cue_id"] for segment in converted["segments"] if set(segment["flags"]) & set(SOURCE_CONFLICT_FLAGS)],
                        "speech_evidence_id": speech_evidence["evidence_id"] if speech_evidence else None,
                        "visual_evidence_id": visual_evidence["evidence_id"] if visual_evidence else None},

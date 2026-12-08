@@ -7,6 +7,8 @@ autorun.once.json
 cookies*.txt
 *.pem
 *.key
+deepseek.dpapi
+**/settings/download-network.json
 # Python / builds / generated task data
 __pycache__/
 *.py[cod]

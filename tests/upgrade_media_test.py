@@ -194,9 +194,13 @@ class ClockArithmeticTests(unittest.TestCase):
     def test_download_arguments_are_a_fixed_list_for_one_video(self):
         target = Path("C:/data/files")
         argv = media.download_argv("https://example.invalid/watch?v=1&list=PL", target, {}, None)
-        self.assertEqual(argv[:5], ["--no-playlist", "--newline", "--write-info-json", "--merge-output-format", "mp4"])
+        self.assertEqual(argv[:6], ["--ignore-config", "--no-playlist", "--newline", "--write-info-json", "--merge-output-format", "mp4"])
         self.assertEqual(argv[-1], "https://example.invalid/watch?v=1&list=PL")  # one argv element; '&' is not shell syntax here
         self.assertNotIn("--cookies-from-browser", argv)                           # never read browser data unless explicitly configured
+        youtube = "https://www.youtube.com/watch?v=sample"
+        preferred = media.download_argv(youtube, target, {}, Path("C:/tools/ffmpeg.exe"))
+        self.assertTrue(preferred[preferred.index("-f") + 1].startswith("bv[vcodec^=avc1]+ba[acodec^=mp4a]"))
+        self.assertNotIn("-f", media.download_argv(youtube, target, {}, None))
         configured = media.download_argv("https://example.invalid/v", target, {"proxy": "http://127.0.0.1:7890", "quality": "最高 1080p",
                                                                                 "browser_login_source": "edge", "youtube_client": "tv"}, Path("C:/tools/ffmpeg.exe"))
         for expected in (["--proxy", "http://127.0.0.1:7890"], ["-f", "bv*[height<=1080]+ba/b[height<=1080]"], ["--cookies-from-browser", "edge"],

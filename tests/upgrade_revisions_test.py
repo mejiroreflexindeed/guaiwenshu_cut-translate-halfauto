@@ -577,7 +577,7 @@ class LaterVersionTests(FreshRunCase):
         self.assertGreater(len(w04.requests_log(self.model)), requests_before)                # translated in full for the new source
         view = subtitles.parse_view((machine_dir / "machine.zh.srt").read_bytes(), "srt")
         self.assertEqual([(cue["start_ms"], cue["end_ms"], cue["text"]) for cue in view["cues"]],
-                         [(520, 1480, "译:はい、そうです"), (1820, 2300, "译:ありがとう"), (2300, 2880, "译:ございます、\n译:アルダンさん")])   # the user's times and split
+                         [(520, 1480, "译:はい、そうです"), (1820, 2300, "译:ありがとう"), (2300, 2880, "译:ございます、\n译:阿尔丹さん")])   # unchanged split with the confirmed glossary
         timing = json.loads((machine_dir / "timing.ms.json").read_text(encoding="utf-8"))["cues"]
         self.assertEqual([(cue["cue_id"], cue["start_ms"], cue["end_ms"]) for cue in timing], [(s["cue_id"], s["start_ms"], s["end_ms"]) for s in segments])
         # the earlier Chinese human revision, the first machine result and all recognition evidence are as they were

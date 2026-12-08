@@ -43,6 +43,9 @@ LEGACY_FALLBACK_PROMPT = "完整、忠实地把日文字幕直译为简体中文
 
 def bundled_defaults_dir() -> Path:
     if getattr(sys, "frozen", False):
+        bundled = Path(sys._MEIPASS) / "defaults" if hasattr(sys, "_MEIPASS") else None
+        if bundled and bundled.is_dir():
+            return bundled
         return Path(sys.executable).resolve().parent / "defaults"
     return Path(__file__).resolve().parents[2] / "config"
 

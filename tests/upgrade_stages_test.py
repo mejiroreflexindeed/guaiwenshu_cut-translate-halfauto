@@ -125,6 +125,27 @@ class StageTestCase(unittest.TestCase):
 
 
 class ModeTests(StageTestCase):
+    def test_cloud_ocr_without_an_ass_template_builds_a_machine_revision(self):
+        from upgrade import deepseek, source, subtitles
+        self.register_engines("llama-server", "sakura-model")
+        queued = self.submit("visual_only", self.silent, settings={"ocr": {"provider": "deepseek"}})
+        raw_page = " <｜ref｜>テスト字幕<｜/ref｜><｜box｜>[[10, 20, 30, 40]]<｜/box｜>\n"
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "fixture"}), patch.object(
+            deepseek, "ocr_pages", side_effect=lambda pdf, count, key, **kw: ("ocr-fixture", [raw_page] * count)
+        ) as remote:
+            self.run_queue()
+        envelope, project, task = self.task(queued)
+        self.assertEqual(envelope["status"], "COMPLETED", envelope["last_error"])
+        self.assertTrue(remote.called)
+        self.assertFalse(self.double.calls)
+        revision, directory = self.machine_revision(project, task)
+        original = source.load_source_revision(project, revision["source_revision_id"])
+        self.assertIsNone(source.timeline_template_ref(original))
+        self.assertEqual(original["segment_set"]["segments"][0]["source_text"], "テスト字幕")
+        audit = json.loads((self.stage_dir(project, task, "OCR") / "ocr-samples.json").read_text(encoding="utf-8"))
+        self.assertEqual((audit["samples"][0]["raw_text"], audit["samples"][0]["text"]), (raw_page, "テスト字幕"))
+        self.assertEqual(json.loads((directory / "style_profile.json").read_text(encoding="utf-8"))["source"], subtitles.BASE_STYLE_ID)
+
     def test_combined_runs_every_stage_and_delivers_an_editable_machine_revision(self):
         self.register_engines()
         queued = self.submit("combined")

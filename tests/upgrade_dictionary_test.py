@@ -30,7 +30,8 @@ class DictionaryTests(unittest.TestCase):
         self.assertIsNone(inputs["guideline"])
         loaded = dictionary.create_revision(self.root, inputs)
         self.assertEqual(loaded["diagnostics"]["unsupported"], [], "the bundled dictionaries contain no unsupported entries")
-        self.assertEqual(loaded["diagnostics"]["entry_counts"]["gpt"], 3)
+        self.assertEqual(loaded["diagnostics"]["entry_counts"]["gpt"], 0)
+        self.assertEqual(loaded["diagnostics"]["entry_counts"]["pre"], 2)
         # the legacy migrated keys and explicit dictionary.* paths both count; use_native_dictionaries=false drops the native files
         inputs = dictionary.resolve_inputs({"translation": {"use_native_dictionaries": False, "native_files": {"native_pre_dictionary": str(self.paths["pre"])}}})
         self.assertIsNone(inputs["pre"])

@@ -36,6 +36,7 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from upgrade.contracts import (
     SCHEMA_VERSION, ContractError, load_record, new_id, parse_json_text, require_record, sha256_file, signature, utc_now,
@@ -73,6 +74,7 @@ class MediaRuntime:
     emit: EventSink = lambda event: None
     media_settings: dict = field(default_factory=dict)      # engine_settings["media"]
     download_settings: dict = field(default_factory=dict)   # engine_settings["download"]
+    download_executable: Path | None = None                 # optional standalone yt-dlp installed for this desktop
 
 
 # --------------------------------------------------------------------------- exact time arithmetic
@@ -1002,7 +1004,7 @@ def prepare_media(plan: dict, *, runtime: MediaRuntime) -> dict:
 def worker_command(name: str) -> tuple[Path, list[str], dict[str, str]]:
     """How this build starts one of its own worker modules (plan 12.3): frozen ``roast.exe worker NAME`` or the dev module form."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable), ["worker", name], {}
+        return Path(sys.executable).with_name("roast.exe"), ["worker", name], {}
     tools_root = str(Path(__file__).resolve().parents[1])
     existing = os.environ.get("PYTHONPATH", "")
     return Path(sys.executable), ["-X", "utf8", "-m", "upgrade.cli", "worker", name], {"PYTHONPATH": tools_root + (os.pathsep + existing if existing else "")}
@@ -1010,23 +1012,28 @@ def worker_command(name: str) -> tuple[Path, list[str], dict[str, str]]:
 
 def download_argv(url: str, output_dir: Path, settings: dict, ffmpeg: Path | None) -> list[str]:
     """Fixed yt-dlp argument list: single video only, info JSON kept, no browser cookies unless explicitly configured."""
-    argv = ["--no-playlist", "--newline", "--write-info-json", "--merge-output-format", "mp4", "-o", str(output_dir / "video.%(ext)s")]
+    argv = ["--ignore-config", "--no-playlist", "--newline", "--write-info-json", "--merge-output-format", "mp4", "-o", str(output_dir / "video.%(ext)s")]
     if settings.get("proxy"):
         argv += ["--proxy", str(settings["proxy"])]
     if ffmpeg is not None:
         argv += ["--ffmpeg-location", str(ffmpeg)]
+    hostname = urlsplit(url).hostname or ""
+    youtube = hostname in {"youtube.com", "youtu.be"} or hostname.endswith(".youtube.com")
     quality = settings.get("quality")
     if quality:
         if quality not in DOWNLOAD_FORMATS:
             raise ContractError("CONFIG_UNSUPPORTED_COMMAND", f"unknown download quality {quality!r}", details={"supported": sorted(DOWNLOAD_FORMATS)})
         argv += ["-f", DOWNLOAD_FORMATS[quality]]
+    elif ffmpeg is not None and youtube:
+        argv += ["-f", "bv[vcodec^=avc1]+ba[acodec^=mp4a]/b[ext=mp4]/bv*+ba/b"]
     browser = settings.get("browser_login_source")
     if browser:
         if browser not in ("edge", "chrome", "firefox"):
             raise ContractError("CONFIG_UNSUPPORTED_COMMAND", f"unknown browser {browser!r}", details={"supported": ["edge", "chrome", "firefox"]})
         argv += ["--cookies-from-browser", browser]
-    if settings.get("js_runtime"):
-        argv += ["--js-runtimes", f"node:{settings['js_runtime']}"]
+    js_runtime = settings.get("js_runtime") or (shutil.which("node") if youtube else None)
+    if js_runtime:
+        argv += ["--js-runtimes", f"node:{js_runtime}"]
     client = settings.get("youtube_client")
     if client:
         if client not in ("android_vr", "tv"):
@@ -1045,9 +1052,11 @@ def download_media(url: str, *, runtime: MediaRuntime) -> dict:
     pending = begin_pending(project_dir)
     files = pending / "files"
     files.mkdir()
-    executable, prefix, env = worker_command("yt-dlp")
+    executable, prefix, env = (runtime.download_executable, [], {}) if runtime.download_executable else worker_command("yt-dlp")
     ffmpeg = resource_executable(runtime.ffmpeg, ("ffmpeg.exe", "ffmpeg")) if runtime.ffmpeg else None
     argv = prefix + download_argv(url, files, runtime.download_settings, ffmpeg)
+    if runtime.download_executable:
+        argv = ["--cache-dir", str(runtime.download_executable.parent / "yt-dlp-cache"), *argv]
     logs = pending / "logs" / "yt-dlp"
     logs.mkdir(parents=True)
     spec = process_spec(executable, argv, cwd=files, log_dir=logs, owner_token=runtime.owner_token, capability_id="cpu", env_overrides=env)
@@ -1055,8 +1064,15 @@ def download_media(url: str, *, runtime: MediaRuntime) -> dict:
     if result["cancelled"] or runtime.cancel.is_set():
         raise ContractError("PROCESS_CANCELLED", "download was cancelled", retryable=True)
     if result["exit_code"] != 0:
-        raise ContractError("PROCESS_FAILED", f"yt-dlp exited with code {result['exit_code']}; a local file can be submitted instead", retryable=True,
-                            details={"exit_code": result["exit_code"], "stderr_tail": _tail(logs / "stderr.log"), "candidate": str(pending)})
+        error = _tail(logs / "stderr.log")
+        kind = "download_failed"
+        if "timed out" in error.lower() or "unable to connect to proxy" in error.lower() or "connection refused" in error.lower():
+            kind = "download_network"
+        elif "HTTP Error 403" in error:
+            kind = "download_forbidden"
+        raise ContractError("PROCESS_FAILED", f"yt-dlp exited with code {result['exit_code']}", retryable=True,
+                            details={"exit_code": result["exit_code"], "stderr_tail": error, "candidate": str(pending),
+                                     "kind": kind})
     videos = sorted(p for p in files.iterdir() if p.is_file() and p.name.startswith("video.") and p.suffix.lower() not in (".json", ".part", ".ytdl", ".tmp"))
     if len(videos) != 1:
         raise ContractError("PROCESS_FAILED", "yt-dlp returned success but did not leave exactly one video file",
@@ -1066,9 +1082,18 @@ def download_media(url: str, *, runtime: MediaRuntime) -> dict:
         "committed_at": utc_now(), "extensions": {"download_id": download_id, "url": url}})
     local = final / "files" / videos[0].name
     info = next((ref for ref in committed["artifact_refs"] if ref["path"].endswith(".info.json")), None)
+    title = None
+    if info:
+        try:
+            document = json.loads((final / info["path"]).read_text(encoding="utf-8"))
+            if isinstance(document.get("title"), str):
+                title = " ".join(document["title"].split()) or None
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            pass
     runtime.emit({"event": "download_committed", "download_id": download_id, "file": videos[0].name})
     return {"download_id": download_id, "local_path": str(local), "info_ref": info,
-            "origin": {"kind": "url", "url": url, "download_id": download_id, "manifest": f"media/downloads/{download_id}/{MANIFEST_NAME}"}}
+            "origin": {"kind": "url", "url": url, "download_id": download_id, "manifest": f"media/downloads/{download_id}/{MANIFEST_NAME}",
+                       "title": title}}
 
 
 __all__ = [

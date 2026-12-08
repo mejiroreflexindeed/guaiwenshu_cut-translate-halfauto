@@ -34,6 +34,16 @@ class CanonicalTests(unittest.TestCase):
         self.speech = w04.speech_evidence(self.media_id, w04.LEGACY_SPEECH, w04.LEGACY_CLOCKS)
         self.visual = w04.visual_evidence(self.media_id, w04.LEGACY_PAGES + [(29000, 29500, "")])   # the trailing placeholder event carries no text
 
+    def test_download_card_after_narration_stays_in_raw_ocr_and_visual_only_mode(self):
+        ad = "Download on Google Play / App Store. All rights reserved."
+        pages = [(100, 600, ad), (28200, 28800, "次回予告"), (29000, 29500, ad)]
+        visual = w04.visual_evidence(self.media_id, pages)
+        built = source.build_source(recognition_mode="combined", timing_mode="mixed", speech_evidence=self.speech, visual_evidence=visual, duration_ms=30000)
+        self.assertEqual(built["ignored_interface_events"], [visual["events"][-1]["id"]])
+        screen = source.build_source(recognition_mode="visual_only", timing_mode="screen", speech_evidence=None, visual_evidence=visual, duration_ms=30000)
+        self.assertEqual(screen["converted"]["segments"][-1]["source_text"], ad)
+        self.assertEqual(visual["events"][-1]["text"], ad)
+
     def test_frozen_v8_slice_is_reproduced_for_mixed_screen_and_speech(self):
         from subtitle_axis_align import Cue
         from subtitle_segments import build_segments
@@ -105,12 +115,43 @@ class CanonicalTests(unittest.TestCase):
         self.assertEqual([(s["start_ms"], s["end_ms"], s["timing_source"]) for s in segments], [(23600, 25680, "speech_parent"), (25680, 28060, "speech_parent")])
         self.assertTrue(all({"WORD_CLOCK_REJECTED", "CHECK"} <= set(s["flags"]) for s in segments))
 
-    def test_cues_beyond_the_media_are_refused_without_clamping(self):
+    def test_machine_tail_under_one_second_is_trimmed_without_changing_evidence(self):
+        for duration in (27061, 28059):
+            with self.subTest(duration=duration):
+                built = source.build_source(recognition_mode="speech_only", timing_mode="speech", speech_evidence=self.speech,
+                                            visual_evidence=None, duration_ms=duration)
+                self.assertEqual(built["converted"]["segments"][-1]["end_ms"], duration)
+                self.assertEqual(built["records"]["segments"][-1]["end_ms"], 28060)
+                self.assertEqual(built["tail_adjustments"][0]["beyond_ms"], 28060 - duration)
+
+    def test_machine_tail_at_one_second_or_without_display_time_requires_review(self):
         with self.assertRaises(c.ContractError) as ctx:
-            source.build_source(recognition_mode="speech_only", timing_mode="speech", speech_evidence=self.speech, visual_evidence=None, duration_ms=27000)
+            source.build_source(recognition_mode="speech_only", timing_mode="speech", speech_evidence=self.speech, visual_evidence=None, duration_ms=27060)
         self.assertEqual((ctx.exception.code, ctx.exception.details["rule_id"]), ("SUBTITLE_INVALID", "QC03_BOUNDS"))
-        self.assertEqual(ctx.exception.details["cues"][0]["end_ms"], 28060)                 # the value is reported, not clamped
-        source.build_source(recognition_mode="speech_only", timing_mode="speech", speech_evidence=self.speech, visual_evidence=None, duration_ms=28059)   # 1 ms tolerance
+        self.assertEqual(ctx.exception.details["cues"][0]["beyond_ms"], 1000)
+        for start in (5000, 4998):  # the second interval would collapse at ASS precision
+            with self.subTest(start=start), self.assertRaises(c.ContractError) as ctx:
+                source.build_source(recognition_mode="visual_only", timing_mode="screen", speech_evidence=None,
+                                    visual_evidence=w04.visual_evidence(self.media_id, [(start, 5250, "画面の字幕")]), duration_ms=5000)
+            self.assertEqual(ctx.exception.details["cues"][0]["beyond_ms"], 250)
+
+    def test_ocr_correction_keeps_raw_words_and_limits_homophone_replacement(self):
+        from upgrade.ocr_corrections import correct_spelling
+
+        result, changes, _ = correct_spelling("里野ダイヤモンドのセンス", "サトノダイヤモンドの扇子")
+        self.assertEqual(result, "サトノダイヤモンドのセンス")
+        self.assertEqual([(change["before"], change["after"]) for change in changes], [("里野ダイヤモンド", "サトノダイヤモンド")])
+        self.assertEqual(correct_spelling("不死穴", "友情トレーニング発生！")[0], "不死穴")
+
+    def test_matching_ocr_and_speech_report_a_shift_from_one_second(self):
+        speech = w04.speech_evidence(self.media_id, [(2000, 4300, "今日はいい天気ですね")])
+        for shift in (999, 1000):
+            with self.subTest(shift=shift):
+                visual = w04.visual_evidence(self.media_id, [(2000 + shift, 4300 + shift, "今日はいい天気ですね")])
+                built = source.build_source(recognition_mode="combined", timing_mode="mixed", speech_evidence=speech,
+                                            visual_evidence=visual, duration_ms=10000)
+                self.assertEqual(built["matched_timing_offsets"], [] if shift < 1000 else
+                                 [{"cue_id": "cue-000001", "start_delta_ms": shift, "end_delta_ms": shift}])
 
     def test_invalid_word_evidence_is_a_coverage_error_not_a_crash(self):
         broken = w04.speech_evidence(self.media_id, w04.LEGACY_SPEECH, {1: [(0, 1, 10, 5)]})

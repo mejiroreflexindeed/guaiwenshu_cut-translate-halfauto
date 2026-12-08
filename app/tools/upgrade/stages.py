@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from upgrade import media, quality as quality_module, recognition, source as source_module, subtitles, translation
+from upgrade import cloud_ocr, media, quality as quality_module, recognition, source as source_module, subtitles, translation
 from upgrade.contracts import SCHEMA_VERSION, ContractError, load_record, new_id, parse_json_text, require_record, sha256_file, sha256_text, utc_now
 from upgrade.resource_catalog import inspect_resources, resolve_resource
 from upgrade.runner import StageContext, stage_signature, update_project
@@ -54,13 +54,14 @@ def roles_for(request: dict) -> list[str]:
     """Every tool/model role this request needs, recognition and translation included (checked once at INPUT)."""
     mode = request["recognition_mode"]
     roles = ["ffprobe", "ffmpeg"]
-    if mode in VISUAL_MODES:
+    if mode in VISUAL_MODES and cloud_ocr.provider(_section(frozen_settings(request), "ocr")) == "magia":
         roles.append("ocr_engine")
     if mode in SPEECH_MODES:
         roles += ["asr_engine", "asr_model"]
         if bool(_section(frozen_settings(request), "recognition").get("vad", True)):
             roles.append("vad_model")
-    roles += list(TRANSLATION_ROLES)
+    if translation.selected_provider(_section(frozen_settings(request), "translation")) == "sakura":
+        roles += list(TRANSLATION_ROLES)
     return roles
 
 
@@ -116,9 +117,15 @@ def _read_json(path: Path) -> dict:
 
 def _media_runtime(ctx: StageContext, roles: dict[str, dict]) -> media.MediaRuntime:
     settings = frozen_settings(ctx.request)
+    download = _section(settings, "download")
+    if ctx.request["input"]["kind"] == "url":
+        network = ctx.data_root / "settings/download-network.json"
+        if network.is_file():
+            download = {**download, "proxy": _read_json(network).get("proxy")}
+    portable = ctx.data_root / "runtime/yt-dlp.exe"
     return media.MediaRuntime(project_dir=ctx.project_dir, ffprobe=roles["ffprobe"], ffmpeg=roles.get("ffmpeg"), log_dir=ctx.attempt_dir / "logs",
                               owner_token=ctx.owner_token, cancel=ctx.cancel, emit=ctx.emit, media_settings=_section(settings, "media"),
-                              download_settings=_section(settings, "download"))
+                              download_settings=download, download_executable=portable if portable.is_file() else None)
 
 
 def _recognition_runtime(ctx: StageContext, roles: dict[str, dict]) -> recognition.RecognitionRuntime:
@@ -181,7 +188,15 @@ class InputStage:
         atomic_write_text(ctx.attempt_dir / "media_input.json", render_json(media_input))
         atomic_write_text(ctx.attempt_dir / "media_record.json", render_json(record))
         media_id = record["media_id"]
-        update_project(ctx.data_root, request["project_id"], lambda project: project["media_ids"].append(media_id) if media_id not in project["media_ids"] else None)
+        title = (extensions.get("origin") or {}).get("title")
+
+        def register(project: dict) -> None:
+            if media_id not in project["media_ids"]:
+                project["media_ids"].append(media_id)
+            if title and project["display_name"] == job_input["value"]:
+                project["display_name"] = title
+
+        update_project(ctx.data_root, request["project_id"], register)
         if request["recognition_mode"] in SPEECH_MODES and record["selected_audio_stream"] is None:
             raise ContractError("NEEDS_SELECTION", "this media has no selected audio stream; choose the visual_only mode for it (the mode is not changed silently)",
                                 details={"kind": "no_audio_stream", "media_id": media_id, "recognition_mode": request["recognition_mode"]})
@@ -235,6 +250,8 @@ def _recognition_request(ctx: StageContext, mode: str, prepared: dict) -> dict:
     record = _read_json(ctx.output_dir("MEDIA_PREP") / "media_record.json")
     roi = _section(settings, "ocr").get("roi") or FULL_FRAME_ROI
     audio = prepared["audio_for_asr"]
+    if mode == "speech_only":
+        settings = {**settings, "recognition": {**_section(settings, "recognition"), "prompt": _asr_prompt(ctx, record)}}
     return require_record("RecognitionRequest", {
         "run_id": ctx.task["run_id"], "media_id": record["media_id"], "recognition_mode": mode,
         "video_artifact": prepared["video_for_review"]["ref"] if mode == "visual_only" else None,
@@ -242,13 +259,26 @@ def _recognition_request(ctx: StageContext, mode: str, prepared: dict) -> dict:
         "roi": roi, "engine_settings": settings, "resource_refs": ctx.request["resource_refs"]})
 
 
+def _asr_prompt(ctx: StageContext, record: dict) -> str:
+    settings = _section(frozen_settings(ctx.request), "recognition")
+    if not settings.get("use_title_prompt", False):
+        return ""
+    title = (record["extensions"].get("origin") or {}).get("title")
+    if not title and ctx.request["input"]["kind"] == "local_video":
+        title = Path(ctx.request["input"]["value"]).stem
+    return recognition.whisper_initial_prompt(title or "")
+
+
 class OcrStage:
-    """On-screen text with the existing MagiaTimeline engine -> VisualEvidence."""
+    """On-screen text from the selected OCR provider -> VisualEvidence."""
     name = "OCR"
 
     def signature_inputs(self, ctx: StageContext) -> dict:
         prepared = _read_json(ctx.output_dir("MEDIA_PREP") / "prepare_result.json")
         settings = _section(frozen_settings(ctx.request), "ocr")
+        if cloud_ocr.provider(settings) == "deepseek":
+            return {"provider": "deepseek", "video_identity": prepared["video_for_review"]["video_identity"], "roi": settings.get("roi") or FULL_FRAME_ROI,
+                    "ffmpeg": _identity(_roles(ctx, ["ffmpeg"])["ffmpeg"]), "step_ms": cloud_ocr.STEP_MS, "adapter_version": cloud_ocr.VERSION}
         return {"video_identity": prepared["video_for_review"]["video_identity"],
                 "ocr": {"strategy": settings.get("strategy", "dtd"), "preset": settings.get("preset", "default"), "engine": settings.get("engine", "speculative"),
                         "max_resolution": settings.get("max_resolution", 0), "ocr": settings.get("ocr", True), "roi": settings.get("roi") or FULL_FRAME_ROI},
@@ -256,8 +286,14 @@ class OcrStage:
 
     def run(self, ctx: StageContext) -> dict:
         prepared = _read_json(ctx.output_dir("MEDIA_PREP") / "prepare_result.json")
-        roles = _roles(ctx, ["ocr_engine"])
-        result = recognition.recognize(_recognition_request(ctx, "visual_only", prepared), runtime=_recognition_runtime(ctx, roles))
+        settings = _section(frozen_settings(ctx.request), "ocr")
+        if cloud_ocr.provider(settings) == "deepseek":
+            record = _read_json(ctx.output_dir("MEDIA_PREP") / "media_record.json")
+            result = cloud_ocr.recognize(ctx, prepared, record, settings.get("roi") or FULL_FRAME_ROI,
+                                         _media_runtime(ctx, _roles(ctx, ["ffprobe", "ffmpeg"])))
+        else:
+            roles = _roles(ctx, ["ocr_engine"])
+            result = recognition.recognize(_recognition_request(ctx, "visual_only", prepared), runtime=_recognition_runtime(ctx, roles))
         evidence = result["visual_evidence"]
         atomic_write_text(ctx.attempt_dir / "visual_evidence.json", render_json(evidence))
         atomic_write_text(ctx.attempt_dir / "recognition_result.json", render_json({"skip_reasons": result["skip_reasons"], "issues": result["issues"]}))
@@ -275,10 +311,13 @@ class AsrStage:
         if not prepared["audio_for_asr"]:
             raise ContractError("NEEDS_SELECTION", "speech recognition needs an audio stream; none was prepared", details={"kind": "no_audio_stream"})
         settings = _section(frozen_settings(ctx.request), "recognition")
+        record = _read_json(ctx.output_dir("MEDIA_PREP") / "media_record.json")
         roles = _roles(ctx, [role for role in roles_for(ctx.request) if role in ("asr_engine", "asr_model", "vad_model")])
+        prompt = _asr_prompt(ctx, record)
         return {"audio_sha256": prepared["audio_for_asr"]["ref"]["sha256"],
                 "recognition": {"language": settings.get("language", "ja"), "vad": settings.get("vad", True),
-                                "word_timestamps": settings.get("word_timestamps", True), "dtw_model": settings.get("dtw_model")},
+                                "word_timestamps": settings.get("word_timestamps", True), "dtw_model": settings.get("dtw_model"),
+                                **({"prompt": prompt} if prompt else {})},
                 "engine": _identity(roles["asr_engine"]), "model": _identity(roles["asr_model"]),
                 "vad_model": _identity(roles["vad_model"]) if "vad_model" in roles else None, "adapter_version": recognition.ADAPTER_VERSION}
 
@@ -328,10 +367,16 @@ class SourceStage:
                     "source_manifest_sha256": sha256_file(loaded["dir"] / MANIFEST_NAME), "adapter_version": source_module.SOURCE_ADAPTER_VERSION}
         speech = _optional_output(ctx, "ASR", "speech_evidence.json")
         visual = _optional_output(ctx, "OCR", "visual_evidence.json")
+        cards = []
+        if mode == "combined" and speech and visual:
+            cards = source_module.closing_store_cards(_read_json(ctx.output_dir("ASR") / "speech_evidence.json"),
+                                                      _read_json(ctx.output_dir("OCR") / "visual_evidence.json"), record["duration_ms"])
         from subtitle_segments import SEGMENTATION_VERSION
+        from upgrade.ocr_corrections import reading_version
         return {"mode": mode, "timing_mode": request["timing_mode"] if mode == "combined" else None, "media_id": record["media_id"], "duration_ms": record["duration_ms"],
                 "speech_sha256": speech["sha256"] if speech else None, "visual_sha256": visual["sha256"] if visual else None,
-                "segmentation_version": SEGMENTATION_VERSION, "adapter_version": source_module.SOURCE_ADAPTER_VERSION}
+                "segmentation_version": SEGMENTATION_VERSION, "adapter_version": source_module.SOURCE_ADAPTER_VERSION,
+                "reading_version": reading_version() if mode == "combined" else None, **({"closing_store_cards": cards} if cards else {})}
 
     def run(self, ctx: StageContext) -> dict:
         request = ctx.request
@@ -356,7 +401,11 @@ class SourceStage:
                 visual = _read_json(ctx.output_dir("OCR") / "visual_evidence.json") if _optional_output(ctx, "OCR", "visual_evidence.json") else None
                 built = source_module.build_source(recognition_mode=mode, timing_mode=request["timing_mode"], speech_evidence=speech, visual_evidence=visual,
                                                    duration_ms=record["duration_ms"])
-                timeline_ref = _optional_output(ctx, "OCR", "ocr/timeline.utf8.ass")
+                # The recognition evidence is required. A provider may also supply an ASS layout.
+                timeline_name = "ocr/timeline.utf8.ass"
+                timeline_ref = None
+                if visual and any(ref["path"] == timeline_name for ref in ctx.outputs["OCR"]["manifest"]["outputs"]):
+                    timeline_ref = _stage_output_ref(ctx, "OCR", timeline_name)
                 evidence_refs = {"speech": _optional_output(ctx, "ASR", "speech_evidence.json"), "visual": _optional_output(ctx, "OCR", "visual_evidence.json"),
                                  "timeline": timeline_ref, "media_prep": ctx.task["stages"][1]["output_manifest"]}
                 loaded = source_module.commit_source_revision(project_dir=ctx.project_dir, project_id=request["project_id"], media_id=record["media_id"], run_id=ctx.task["run_id"],
@@ -394,18 +443,23 @@ class TranslationStage:
 
     def signature_inputs(self, ctx: StageContext) -> dict:
         pointer = _source_pointer(ctx)
-        roles = _roles(ctx, list(TRANSLATION_ROLES))
-        params = translation.effective_parameters(_translation_settings(ctx.request))
+        settings = _translation_settings(ctx.request)
+        provider = translation.selected_provider(settings)
+        roles = _roles(ctx, list(TRANSLATION_ROLES)) if provider == "sakura" else {}
+        params = translation.effective_parameters(settings)
         snapshot = ctx.request["config_snapshot"]
         return {"segments_sha256": pointer["segments_ref"]["sha256"], "source_revision_id": pointer["source_revision_id"],
                 "dictionary_revision_id": snapshot["dictionary_revision_id"], "accepted_dictionary_warnings": sorted(snapshot["accepted_dictionary_warnings"]),
                 "parameters": {key: params[key] for key in ("batch_size", "context_size", "gpu_layers", "temperature", "top_p", "use_native_dictionaries", "native_prompt_mode")},
-                "engine": _identity(roles["translation_engine"]), "model": _identity(roles["translation_model"]),
+                "provider": provider,
+                "engine": _identity(roles["translation_engine"]) if roles else translation.remote_reference("deepseek-api"),
+                "model": _identity(roles["translation_model"]) if roles else translation.remote_reference(translation.DEEPSEEK_MODEL),
                 "adapter_version": translation.TRANSLATION_ADAPTER_VERSION, "protocol": translation.PROTOCOL_ID}
 
     def run(self, ctx: StageContext) -> dict:
         pointer = _source_pointer(ctx)
-        roles = _roles(ctx, list(TRANSLATION_ROLES))
+        provider = translation.selected_provider(_translation_settings(ctx.request))
+        roles = _roles(ctx, list(TRANSLATION_ROLES)) if provider == "sakura" else {}
         request = require_record("TranslationRequest", {
             "run_id": ctx.task["run_id"], "source_revision_id": pointer["source_revision_id"], "segments_ref": pointer["segments_ref"],
             "config_snapshot": ctx.request["config_snapshot"], "checkpoint_dir": str(ctx.run_dir / "checkpoints" / "translation")})

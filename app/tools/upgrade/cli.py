@@ -178,10 +178,24 @@ def _dictionary_for_request(config: dict, engine: dict, *, accept: bool) -> tupl
 
 def _submit_job(config: dict, *, mode: str, timing_mode: str | None, video_arg: str | None, url: str | None, project: str | None,
                 source_revision: str | None, video_stream_arg: str | None, audio_stream_arg: str | None, copy_original: bool, accept: bool,
-                display_name: str | None) -> tuple[dict, dict, dict, list]:
+                display_name: str | None, translation_provider: str | None = None, ocr_provider: str | None = None, whisper_prompt: bool = False,
+                output_directory: str | None = None, output_kind: str = "mp4_burn") -> tuple[dict, dict, dict, list]:
     """Build and persist one request with the configuration as it is now (``submit`` and ``queue copy``)."""
     from upgrade.runner import build_job_request, project_dir, submit
     engine = _engine_settings_for(config)
+    if translation_provider:
+        engine["translation"] = {**(engine.get("translation") or {}), "provider": translation_provider}
+    if ocr_provider:
+        engine["ocr"] = {**(engine.get("ocr") or {}), "provider": ocr_provider}
+    if (engine.get("translation") or {}).get("provider") == "deepseek" or (
+        mode in ("combined", "visual_only") and (engine.get("ocr") or {}).get("provider") == "deepseek"
+    ):
+        from upgrade.deepseek import require_key
+        require_key(Path(config["data_root"]))
+    if whisper_prompt:
+        engine["recognition"] = {**(engine.get("recognition") or {}), "use_title_prompt": True}
+    if output_directory and (not Path(output_directory).is_absolute() or not Path(output_directory).is_dir()):
+        raise ContractError("NEEDS_SELECTION", "请选择一个现有的输出文件夹")
     source_media_id = None
     if mode == "supplied_source":
         if not (project and source_revision):
@@ -220,6 +234,8 @@ def _submit_job(config: dict, *, mode: str, timing_mode: str | None, video_arg: 
     )
     if audio_stream_arg == "none":
         request["extensions"]["audio_stream"] = "none"
+    if output_directory:
+        request["extensions"]["quick_output"] = {"base": str(Path(output_directory).resolve()), "kind": output_kind}
     if copy_original:
         request["extensions"]["copy_original"] = True
     envelope = submit(config["data_root"], request, display_name=display_name or default_name)
@@ -231,7 +247,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
     request, envelope, prepared, warnings = _submit_job(
         config, mode=args.mode, timing_mode=args.timing_mode, video_arg=args.video, url=args.url, project=args.project, source_revision=args.source_revision,
         video_stream_arg=args.video_stream, audio_stream_arg=args.audio_stream, copy_original=args.copy_original,
-        accept=args.accept_dictionary_warnings, display_name=args.display_name)
+        accept=args.accept_dictionary_warnings, display_name=args.display_name, translation_provider=args.translation_provider,
+        ocr_provider=args.ocr_provider, whisper_prompt=args.whisper_prompt, output_directory=args.output_directory, output_kind=args.output_kind)
     _emit(_result("submit", ok=True, ids={"project_id": request["project_id"], "request_id": request["request_id"], "status": envelope["status"],
                                            "dictionary_revision_id": prepared["revision_id"],
                                            "duplicate": envelope["request"]["request_id"] == request["request_id"] and envelope["created_at"] != request["created_at"]},
@@ -711,6 +728,11 @@ def build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument("--copy-original", action="store_true")
     submit_parser.add_argument("--accept-dictionary-warnings", action="store_true")
     submit_parser.add_argument("--display-name", default=None)
+    submit_parser.add_argument("--translation-provider", default=None, choices=("sakura", "deepseek"))
+    submit_parser.add_argument("--ocr-provider", default=None, choices=("magia", "deepseek"))
+    submit_parser.add_argument("--whisper-prompt", action="store_true")
+    submit_parser.add_argument("--output-directory", default=None, help="主窗口任务的输出文件夹")
+    submit_parser.add_argument("--output-kind", default="mp4_burn", choices=("mp4_burn", "mkv_soft"))
     submit_parser.set_defaults(func=cmd_submit, command="request")
 
     queue_parser = sub.add_parser("queue", help="队列执行与取消")

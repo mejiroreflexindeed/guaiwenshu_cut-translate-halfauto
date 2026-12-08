@@ -90,7 +90,7 @@ class SpeechTests(RecognitionTestCase):
         staged_audio, base = Path(argv[5]), Path(argv[7])
         self.assertEqual(call["executable"], "whisper-cli.exe")
         self.assertEqual(argv, ["-m", str(self.paths["whisper-model"]), "-osrt", "-l", "ja", str(staged_audio), "-of", str(base),
-                                "-ojf", "-dtw", "large.v3", "--vad", "--vad-model", str(self.paths["whisper-vad-model"])])
+                                "-ojf", "-dtw", "large.v3", "--vad", "--vad-model", str(self.paths["whisper-vad-model"]), "--print-progress"])
         self.assertTrue(str(staged_audio).isascii() and str(base).isascii())      # whisper.cpp only ever sees ASCII paths
         self.assertFalse(str(self.audio).isascii())                               # ...although the project lives in a non-ASCII folder
         self.assertEqual(len(double.calls), 1)

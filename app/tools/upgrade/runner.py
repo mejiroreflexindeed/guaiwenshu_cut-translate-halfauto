@@ -233,6 +233,9 @@ def resume(data_root: Path | str, run_id: str) -> dict:
     """Re-queue the failed/interrupted request of ``run_id`` with its original configuration (new attempts, same run)."""
     for envelope in list_envelopes(data_root):
         if envelope.get("run_id") == run_id:
+            if envelope["status"] == "RUNNING" and not executor_is_live(data_root):
+                recover(data_root)  # obtains the executor lock before marking abandoned work interrupted
+                envelope = load_envelope(data_root, envelope["request"]["request_id"])
             if envelope["status"] not in ("FAILED", "INTERRUPTED"):
                 raise ContractError("NEEDS_SELECTION", f"run {run_id} is {envelope['status']}; only FAILED/INTERRUPTED runs can be resumed",
                                     details={"run_id": run_id, "status": envelope["status"]})
@@ -291,7 +294,8 @@ def queue_rows(data_root: Path | str) -> dict:
                 task = load_task(run_dir(project, envelope["run_id"]))
             except ContractError:
                 task = None
-        running = envelope["status"] == "RUNNING"
+        status = "INTERRUPTED" if envelope["status"] == "RUNNING" and not live else envelope["status"]
+        running = status == "RUNNING"
         active = task.get("active_stage") if (task and running) else None
         started = _stage(task, active).get("started_at") if active else None
         machine = task.get("machine_revision_id") if task else None
@@ -299,7 +303,7 @@ def queue_rows(data_root: Path | str) -> dict:
         rows.append({
             "request_id": request["request_id"], "project_id": project_id, "run_id": envelope.get("run_id"),
             "display_name": record.get("display_name") if record else None, "input": dict(request["input"]),
-            "recognition_mode": request["recognition_mode"], "timing_mode": request["timing_mode"], "status": envelope["status"],
+            "recognition_mode": request["recognition_mode"], "timing_mode": request["timing_mode"], "status": status,
             "active_stage": active, "stage_started_at": started, "elapsed_seconds": _elapsed_seconds(started) if active else None, "progress": None,
             "machine_revision_id": machine, "human_revisions": len(record.get("review_revision_ids") or []) if record else 0,
             "quality": _machine_quality(project, machine) if machine else None,
@@ -449,7 +453,8 @@ class QueueRunner:
         self.owner_token = new_id()
 
     # -- queue loop
-    def run_queue(self, *, cancel: CancelToken | None = None, continue_on_error: bool | None = None) -> dict:
+    def run_queue(self, *, cancel: CancelToken | None = None, continue_on_error: bool | None = None,
+                  on_result: Callable[[dict], None] | None = None) -> dict:
         cancel = cancel or CancelToken()
         if continue_on_error is None:
             continue_on_error = bool(self.config["defaults"]["continue_on_error"])
@@ -487,10 +492,13 @@ class QueueRunner:
                 project = project_dir(self.data_root, finished["request"]["project_id"])
                 task = load_task(run_dir(project, finished["run_id"])) if finished.get("run_id") else None
                 revision_id = task.get("machine_revision_id") if task else None
-                summary["requests"].append({"request_id": request_id, "project_id": finished["request"]["project_id"], "run_id": finished.get("run_id"), "status": status,
-                                            "machine_revision_id": revision_id,
-                                            "machine_revision_dir": str(project / "revisions" / "machine" / revision_id) if revision_id else None,
-                                            "error": finished["last_error"]["code"] if finished.get("last_error") else None})
+                result = {"request_id": request_id, "project_id": finished["request"]["project_id"], "run_id": finished.get("run_id"), "status": status,
+                          "machine_revision_id": revision_id,
+                          "machine_revision_dir": str(project / "revisions" / "machine" / revision_id) if revision_id else None,
+                          "error": finished["last_error"]["code"] if finished.get("last_error") else None}
+                summary["requests"].append(result)
+                if on_result is not None:
+                    on_result(result)
                 if status == "FAILED" and not continue_on_error:
                     break
         return summary
@@ -588,7 +596,8 @@ class QueueRunner:
             error = ContractError("STAGE_UNAVAILABLE", f"this build has no implementation for stage {name}", details={"stage": name})
             return self._mark_failed(ctx, name, None, error)
         try:
-            sig = stage_signature(name, request, impl.signature_inputs(ctx))
+            inputs = impl.signature_inputs(ctx)
+            sig = stage_signature(name, request, inputs)
         except ContractError as exc:
             return self._mark_failed(ctx, name, None, exc)
         except Exception as exc:  # noqa: BLE001 - implementation bug must surface as a failed stage, not a crash
@@ -596,6 +605,13 @@ class QueueRunner:
 
         # cache: identical signature + verified committed manifest (this run first, then earlier runs of the project)
         reuse = self._find_committed(project, run, name, sig)
+        # A previous build serialized the disabled Whisper prompt as an empty string.
+        # Both representations run exactly the same command; an enabled prompt is a new input.
+        if reuse is None and name == "ASR" and isinstance(inputs.get("recognition"), dict) and "prompt" not in inputs["recognition"]:
+            alias = stage_signature(name, request, {**inputs, "recognition": {**inputs["recognition"], "prompt": ""}})
+            reuse = self._find_committed(project, run, name, alias)
+            if reuse is not None:
+                sig = alias
         if reuse is not None:
             manifest, attempt_dir, source_run = reuse
             pointer = artifact_ref(project, attempt_dir / MANIFEST_NAME)
@@ -690,6 +706,7 @@ class QueueRunner:
     def _mark_failed(self, ctx: StageContext, name: str, attempt: dict | None, error: ContractError) -> str:
         task, stage = ctx.task, _stage(ctx.task, name)
         payload = error.to_dict()
+        payload["stage"] = payload["stage"] or name
         if attempt is not None:
             attempt.update({"status": "FAILED", "ended_at": utc_now(), "error": payload})
         stage.update({"status": "FAILED", "ended_at": utc_now(), "error": payload})
@@ -732,7 +749,7 @@ def _recover_owned(data_root: Path) -> dict:
         if task is not None:
             rebuilt += recover_run_pointers(project, run, task)
         if envelope["status"] == "RUNNING":
-            error = ContractError("PROCESS_FAILED", "executor ended before the stage checkpoint completed", retryable=True,
+            error = ContractError("PROCESS_FAILED", "executor ended before the stage checkpoint completed", stage=task.get("active_stage") if task else None, retryable=True,
                                   details={"kind": "unclean_shutdown"}).to_dict()
             if task is not None:
                 for stage in task["stages"]:

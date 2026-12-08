@@ -18,9 +18,10 @@ datas = [
     (str(root / "app" / "config" / "dict_gpt.txt"), "defaults"),
     (str(root / "app" / "config" / "dict_after.txt"), "defaults"),
     (str(root / "schemas"), "schemas"),
+    (str(root / "app" / "assets" / "quick_roast.ico"), "assets"),
 ]
 hidden = ["upgrade", "upgrade.contracts", "upgrade.config", "upgrade.storage", "upgrade.resource_catalog", "upgrade.cli"]
-excludes = ["torch", "paddle", "qwen_asr", "pywinauto", "win32gui", "PIL"]
+excludes = ["torch", "paddle", "qwen_asr", "pywinauto", "win32gui"]
 
 cli_analysis = Analysis(
     [str(tools / "upgrade" / "cli.py")],
@@ -56,7 +57,7 @@ cli_exe = EXE(
 gui_exe = EXE(
     gui_pyz, gui_analysis.scripts, [],
     exclude_binaries=True, name="roast-gui", console=False, debug=False, strip=False, upx=False,
-    disable_windowed_traceback=False, argv_emulation=False,
+    disable_windowed_traceback=False, argv_emulation=False, icon=str(root / "app" / "assets" / "quick_roast.ico"),
 )
 
 COLLECT(

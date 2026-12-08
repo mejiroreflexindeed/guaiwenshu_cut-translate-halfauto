@@ -87,6 +87,22 @@ class ExportCase(SharedRunCase):
 
 
 class SubtitleExportTests(ExportCase):
+    def test_machine_burn_waits_for_required_translation_review_but_srt_is_available(self):
+        resolved = self.resolve(self.machine_id)
+        report = c.load_record("QualityReport", self.project / resolved["directory"] / "quality.json")
+        report["issues"].append({"rule_id": "QC19_UNCERTAIN", "observed": {"required_review": True},
+                                 "cue_ids": ["cue-000001"]})
+        target = self.destination("待校对")
+        request = {"schema_version": 2, "export_id": c.new_id(), "project_id": self.project_id, "revision_id": self.machine_id,
+                   "media_id": self.media_id, "kind": "mp4_burn", "selected_audio_stream": None, "profile_id": "mp4_burn_sdr_v1",
+                   "destination_root": str(target), "include_media": False, "quality_acknowledgement": {}, "created_at": c.utc_now()}
+        with self.assertRaises(c.ContractError) as stopped:
+            export.run_export({"request": request, "revision": resolved, "quality_report": report, "format": None})
+        self.assertEqual(stopped.exception.details["cue_ids"], ["cue-000001"])
+        self.assertFalse(target.exists())
+        self.export(self.machine_id, "subtitles", target)
+        self.assertTrue((target / "machine.zh.srt").is_file())
+
     def test_a_subtitle_export_copies_the_chosen_bytes_once_and_keeps_their_review_status(self):
         target = self.destination("机器字幕")
         result = self.export(self.machine_id, "subtitles", target)

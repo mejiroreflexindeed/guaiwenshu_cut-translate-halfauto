@@ -7,7 +7,7 @@ multiplication, context overflow, foreign servers on the port, dictionary pre/gp
 handling, resume without repeated requests. Nothing here says anything about translation quality.
 """
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import json
 import socket
 import tempfile
@@ -95,6 +95,61 @@ class TranslationTestCase(unittest.TestCase):
 
 
 class ProtocolTests(TranslationTestCase):
+    def test_deepseek_uses_fixed_https_origin_and_keeps_credentials_out_of_evidence(self):
+        key = "local-test-credential"
+        fake = Mock()
+        answer = fake.getresponse.return_value
+        answer.status = 200
+        answer.headers = {"Content-Type": "application/json"}
+        answer.read.return_value = json.dumps({"echoed_key": key, "choices": [{"finish_reason": "stop",
+                    "message": {"content": "测试译文"}}]}, ensure_ascii=False).encode("utf-8")
+        runtime = self.runtime()
+        folder = runtime.output_dir / "external"
+        with patch.object(translation.http.client, "HTTPSConnection", return_value=fake) as connect:
+            result = translation.Transport(runtime, external_key=key).post_json(translation.DEEPSEEK_ENDPOINT + "/chat/completions",
+                                                                              {"stream": False}, exchange_dir=folder)
+        self.assertEqual(connect.call_args.args[0], "api.deepseek.com")
+        self.assertEqual(fake.request.call_args.kwargs["headers"]["Authorization"], "Bearer " + key)
+        self.assertEqual(result["echoed_key"], "[REDACTED]")
+        self.assertTrue(all(key.encode() not in path.read_bytes() for path in folder.iterdir()))
+
+    def test_bad_body_retries_only_its_row_and_keeps_the_second_response(self):
+        self.assertIn("TRANSLATION_EXTRA_LINES", translation.structural_review_flags("一行\n二行\n三行", "\n".join(["原样加了整句"] * 8)))
+        self.assertIn("TRANSLATION_SOURCE_COPIED", translation.structural_review_flags("次回予告", "次回予告"))
+        self.assertEqual(translation.structural_review_flags("完全一致", "完全一致"), [])
+        w04.set_behaviour(self.model, responses=[{"kind": "sse", "content": "字幕8：别句\n这一行正常"},
+                                                  {"kind": "sse", "content": "保存编号、时间码和片段身份"}])
+        request, _ = self.request(["こんにちは", "次の一文"])
+        self.translate(request)
+        items = self.translations()["records"]
+        self.assertEqual(self.translations()["extensions"]["stats"]["quality_retries"], 1)
+        self.assertEqual(items[1]["target_text"], "这一行正常")
+        self.assertEqual(items[0]["target_text"], "保存编号、时间码和片段身份")
+        self.assertIn("TRANSLATION_PROMPT_LEAK", items[0]["flags"])
+        self.assertEqual(len(w04.requests_log(self.model)), 2)
+        self.assertIn("字幕8", (self.output / "exchanges/000001/response.body").read_text(encoding="utf-8"))
+
+    def test_repeated_stream_is_retried_then_leaves_an_editable_review_marker(self):
+        loop = {"kind": "sse", "content": "\n".join(f"字幕{number}：循环输出" for number in range(9)),
+                "finish": None, "done": False}
+        plain = {**loop, "content": "循环输出\n" * 9}
+        w04.set_behaviour(self.model, responses=[loop, plain, {"kind": "sse", "content": "后面一行正常。"}])
+        request, _ = self.request(["こんにちは\nどうぞ", "次の一文"])
+        self.translate(request)
+        first, following = self.translations()["records"]
+        self.assertEqual(first["target_text"], translation.REPEATED_STREAM_MARKER)
+        self.assertIn("TRANSLATION_REPEATED_STREAM", first["flags"])
+        self.assertEqual(following["target_text"], "后面一行正常。")
+        log = w04.requests_log(self.model)
+        self.assertEqual(len(log), 3)
+        self.assertIn("次の一文", log[0]["payload"]["messages"][0]["content"])
+        self.assertNotIn("次の一文", log[1]["payload"]["messages"][0]["content"])
+        exchange = self.output / "exchanges/000002"
+        meta = json.loads((exchange / "exchange.json").read_text(encoding="utf-8"))
+        recorded = (exchange / "response.body").read_bytes()
+        self.assertEqual((meta["state"], meta["response_complete"], meta["response_sha256"]),
+                         ("REJECTED", False, c.sha256_bytes(recorded)))
+
     def test_complete_stream_maps_lines_in_order_and_keeps_request_and_response_bytes(self):
         request, segment_set = self.request(["こんにちは", "トレーナーのウマ娘です", "最後の一文"])
         result = self.translate(request)

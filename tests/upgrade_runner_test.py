@@ -261,6 +261,17 @@ class CacheFailureRecoveryTests(RunnerTestCase):
         with ExecutorLock(self.root):
             self.assertTrue(r.recover(self.root)["skipped"])
 
+    def test_queue_can_resume_a_stale_running_request_but_leaves_a_live_executor_alone(self):
+        envelope = r.submit(self.root, self.request())
+        envelope.update(status="RUNNING", run_id=c.new_id())
+        r._save_envelope(self.root, envelope)
+        with ExecutorLock(self.root):
+            with self.assertRaises(c.ContractError):
+                r.resume(self.root, envelope["run_id"])
+        self.assertEqual(r.queue_rows(self.root)["requests"][0]["status"], "INTERRUPTED")
+        self.assertEqual(r.load_envelope(self.root, envelope["request"]["request_id"])["status"], "RUNNING")
+        self.assertEqual(r.resume(self.root, envelope["run_id"])["status"], "QUEUED")
+
 
 class CancellationTests(RunnerTestCase):
     def test_cancel_running_request_kills_owned_child_and_leaves_no_done(self):
