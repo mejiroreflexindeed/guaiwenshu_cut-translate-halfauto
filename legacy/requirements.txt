@@ -1,0 +1,4 @@
+# Full install (core + legacy). Verified on Windows / Python 3.10 (legacy) ; Python 3.13 lock pending (B02).
+-r requirements-core.txt
+-r requirements-legacy.txt
+imageio-ffmpeg==0.6.0

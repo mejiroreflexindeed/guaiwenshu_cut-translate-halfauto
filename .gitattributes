@@ -8,3 +8,4 @@
 *.spec text eol=lf
 *.cmd text eol=crlf
 *.ico binary
+*.bat text eol=crlf

@@ -21,6 +21,20 @@ venv/
 /app/output/
 /app/runtime/
 /app/inbox/
+# the previous program now lives in legacy/: its task data stays local too
+/legacy/dist/
+/legacy/build/work/
+/legacy/test-results/
+/legacy/app/work/
+/legacy/app/output/
+/legacy/app/runtime/
+/legacy/app/inbox/
+# new program: built interface, packages and locally placed tools/models
+/studio/static/
+/web/node_modules/
+*.tsbuildinfo
+/bin/
+/models/
 *.log
 # Media, model weights and third-party binaries are not source
 *.exe
